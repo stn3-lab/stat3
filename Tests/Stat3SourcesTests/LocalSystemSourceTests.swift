@@ -53,7 +53,7 @@ final class LocalSystemSourceTests: XCTestCase {
         var iter = source.batches.makeAsyncIterator()
         await assertAsync(true, await iter.next() == nil, file: file, line: line)
     }
-    private func assertAsync<T: Equatable>(_ expected: T, _ read: @autoclosure () async -> T, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) async {
+    private func assertAsync<T: Equatable & Sendable>(_ expected: T, _ read: @autoclosure () async -> T, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) async {
         let actual = await read()
         XCTAssertEqual(actual, expected, message, file: file, line: line)
     }

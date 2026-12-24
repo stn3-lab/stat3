@@ -170,7 +170,11 @@ final class PanelRenderTests: XCTestCase {
     }
 
     func testTheCoreBarsKeepGeometrySingleRowAndCompactLabels() throws {
-        let series = [(M.cpuUser, 0.21), (M.cpuSystem, 0.10), (M.cpuFrequency, 1.2e9), (M.cpuTemperature, 44), (M.load1, 3.25), (M.load5, 2.80), (M.load15, 2.40), (M.uptime, 14 * 86_400 + 4 * 3_600)].map { P.wave($0, $1) }
+        let baseMetrics: [(BuiltinMetric, Double)] = [
+            (M.cpuUser, 0.21), (M.cpuSystem, 0.10), (M.cpuFrequency, 1.2e9), (M.cpuTemperature, 44.0),
+            (M.load1, 3.25), (M.load5, 2.80), (M.load15, 2.40), (M.uptime, Double(14 * 86_400 + 4 * 3_600)),
+        ]
+        let series = baseMetrics.map { P.wave($0.0, $0.1) }
             + U.cpuCoreSeries(count: 12, efficiencyCount: 4, at: now, wave: true) { Double(5 + ($0 * 7) % 60) / 100 }
         let view = P.panel(.cpu, snapshot: U.snapshot(series, at: now), processes: U.sampleProcesses())
         XCTAssertEqual(try XCTUnwrap(try assertSingleRowCoreBars(view, count: 12, efficiencyCount: 4, labelSlop: 0).first).bar.height, DS.Metrics.coreBarHeight, accuracy: 0.5)
@@ -811,8 +815,8 @@ final class ModulePanelAccessibilityTests: XCTestCase {
         for (id, expected) in [("network.location", "Automatic"), ("network.inactive", "en2, Ethernet Adapter (en5)"), ("network.interface.en0", "192.168.1.5")] { XCTAssertEqual(try axValue(id, in: netLive), expected) }
     }
     func testACompositionRowSpeaksEveryLineInTheCardsOrder() throws {
-        let view = hostPanel(.memory, [(M.memoryComposition, 2 * 1024 * 1024 * 1024, ["state": "app"]), (M.memoryComposition, 1024 * 1024 * 1024, ["state": "wired"])]), f = MetricFormatter()
-        XCTAssertTrue(try XCTUnwrap(try axValue("memory.composition", in: view)).hasPrefix("\(L10n.shared.text("metric.memory.composition.app")) \(f.string(value: 2 * 1024 * 1024 * 1024, format: .bytes)) · \(L10n.shared.text("metric.memory.composition.wired")) \(f.string(value: 1024 * 1024 * 1024, format: .bytes))"))
+        let view = hostPanel(.memory, [(M.memoryComposition, 2.0 * 1024 * 1024 * 1024, ["state": "app"]), (M.memoryComposition, 1024.0 * 1024 * 1024, ["state": "wired"])]), f = MetricFormatter()
+        XCTAssertTrue(try XCTUnwrap(try axValue("memory.composition", in: view)).hasPrefix("\(L10n.shared.text("metric.memory.composition.app")) \(f.string(value: 2.0 * 1024 * 1024 * 1024, format: .bytes)) · \(L10n.shared.text("metric.memory.composition.wired")) \(f.string(value: 1024.0 * 1024 * 1024, format: .bytes))"))
     }
     func testASensorRowsSpokenValueKeepsTheFanUnit() throws { XCTAssertEqual(try axValue("sensors.fans", in: hostPanel(.sensors, [(M.fanSpeed, 1_285, ["fan": "0"])])), "\(L10n.shared.text("panel.fan")) 1,285 rpm") }
     func testAVolumeRowSpeaksItsAvailableSpace() throws {

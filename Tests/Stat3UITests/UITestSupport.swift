@@ -24,22 +24,22 @@ func assertEventually(_ message: String = "", timeout: TimeInterval = 2.0, pollI
     let matched = await waitUntil(timeout: timeout, pollInterval: pollInterval, isolation: isolation, condition: condition)
     XCTAssertTrue(matched, message, file: file, line: line)
 }
-func assertAsyncEqual<T: Equatable>(_ actual: @autoclosure () async throws -> T, _ expected: T, _ message: String = "",
+func assertAsyncEqual<T: Equatable & Sendable>(_ actual: @autoclosure () async throws -> T, _ expected: T, _ message: String = "",
                                     isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line) async rethrows {
     let value = try await actual()
     XCTAssertEqual(value, expected, message, file: file, line: line)
 }
-func assertAsyncNil<T>(_ actual: @autoclosure () async throws -> T?, _ message: String = "",
+func assertAsyncNil<T: Sendable>(_ actual: @autoclosure () async throws -> T?, _ message: String = "",
                        isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line) async rethrows {
     let value = try await actual()
     XCTAssertNil(value, message, file: file, line: line)
 }
-func assertAsyncNotNil<T>(_ actual: @autoclosure () async throws -> T?, _ message: String = "",
+func assertAsyncNotNil<T: Sendable>(_ actual: @autoclosure () async throws -> T?, _ message: String = "",
                           isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line) async rethrows {
     let value = try await actual()
     XCTAssertNotNil(value, message, file: file, line: line)
 }
-func unwrapAsync<T>(_ actual: @autoclosure () async throws -> T?, _ message: String = "",
+func unwrapAsync<T: Sendable>(_ actual: @autoclosure () async throws -> T?, _ message: String = "",
                     isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line) async throws -> T {
     let value = try await actual()
     return try XCTUnwrap(value, message, file: file, line: line)

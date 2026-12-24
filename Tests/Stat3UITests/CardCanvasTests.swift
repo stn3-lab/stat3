@@ -500,7 +500,11 @@ final class BarColumnRenderTests: XCTestCase {
 
     func testTheSparklineBreaksAtAGap() throws {
         let view = PlotChartView(kind: .sparkline, frame: NSRect(x: 0, y: 0, width: 240, height: 60))
-        view.reading = ChartReading(series: [series(U.points((0..<60).filter { !(20..<35).contains($0) }.map { (Double($0) * 2, 0.4 + 0.1 * sin(Double($0))) }, from: start), name: "system.cpu.utilization", role: .primary)])
+        let samples: [(TimeInterval, Double)] = (0..<60)
+            .filter { !(20..<35).contains($0) }
+            .map { (Double($0) * 2.0, 0.4 + 0.1 * sin(Double($0))) }
+        let points = U.points(samples, from: start)
+        view.reading = ChartReading(series: [series(points, name: "system.cpu.utilization", role: .primary)])
         let rep = try XCTUnwrap(U.renderBitmap(view)), factor = CGFloat(rep.pixelsWide) / 240
         func columnHasInk(_ column: Int) -> Bool {
             let x = Int((CGFloat(column) + 0.5) * 240 / 59 * factor)

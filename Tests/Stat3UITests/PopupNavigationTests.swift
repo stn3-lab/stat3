@@ -42,8 +42,9 @@ final class PopupNavigationTests: XCTestCase {
         XCTAssertEqual([try U.decode(UserSettings.self, "{}").popupNavigationMode, try U.decode(UserSettings.self, #"{"popupNavigationMode":"tripleWindow"}"#).popupNavigationMode,
                         try U.roundTrip(U.settings { $0.popupNavigationMode = .singleWindow }).popupNavigationMode], [.dualColumn, .dualColumn, .singleWindow])
         let (_, content) = try U.settingsWindow(page: .popup), control = try XCTUnwrap(U.segmentedLabeled("settings.popup.navigation", in: content))
-        XCTAssertTrue([control.segmentCount, control.selectedSegment] == [2, 0]
-                      && [control.label(forSegment: 0), control.label(forSegment: 1)] == [PopupNavigationMode.dualColumn, .singleWindow].map { L10n.shared.text($0.titleKey) })
+        XCTAssertEqual(control.segmentCount, 2)
+        XCTAssertEqual(control.selectedSegment, 0)
+        XCTAssertEqual([control.label(forSegment: 0), control.label(forSegment: 1)], [PopupNavigationMode.dualColumn, .singleWindow].map { Optional(L10n.shared.text($0.titleKey)) })
     }
 
     func testClickingACardLocksTheDockedDetailAndClickingAgainClosesIt() {
@@ -539,11 +540,13 @@ final class PanelPlacementTests: XCTestCase {
     private let screen = NSRect(x: 0, y: 0, width: 1_440, height: 900)
     func testAPanelToTheRightTouchesTheParentEdge() { XCTAssertEqual(PopupPlacement.panelX(toTheRight: true, parent: NSRect(x: 700, y: 400, width: 301, height: 600), width: 272, screen: screen), 1_001) }
     func testPanelEdgeTouchingAndScreenClamping() {
-        for (actual, expected) in [
-            (PopupPlacement.panelX(toTheRight: false, parent: NSRect(x: 900, y: 400, width: 301, height: 600), width: 391, screen: screen), CGFloat(509)),
-            (PopupPlacement.panelX(toTheRight: true, parent: NSRect(x: 1_300, y: 400, width: 301, height: 600), width: 272, screen: screen), 1_440 - 272 - 6),
-            (PopupPlacement.panelY(top: 900, height: 646, screen: screen), 900 - 646 - 2), (PopupPlacement.panelY(top: 300, height: 646, screen: screen), 6),
-        ] { XCTAssertEqual(actual, expected) }
+        let cases: [(CGFloat, CGFloat)] = [
+            (PopupPlacement.panelX(toTheRight: false, parent: NSRect(x: 900, y: 400, width: 301, height: 600), width: 391, screen: screen), 509.0),
+            (PopupPlacement.panelX(toTheRight: true, parent: NSRect(x: 1_300, y: 400, width: 301, height: 600), width: 272, screen: screen), CGFloat(1_440 - 272 - 6)),
+            (PopupPlacement.panelY(top: 900, height: 646, screen: screen), CGFloat(900 - 646 - 2)),
+            (PopupPlacement.panelY(top: 300, height: 646, screen: screen), 6.0),
+        ]
+        for (actual, expected) in cases { XCTAssertEqual(actual, expected) }
     }
 }
 
@@ -552,12 +555,18 @@ final class PopupPlacementTests: XCTestCase {
     private let screen = NSRect(x: 0, y: 0, width: 3_008, height: 1_660), item = NSRect(x: 2_334, y: 1_636, width: 146, height: 24), size = NSSize(width: 301, height: 734)
     func testPopupAnchoringAndClamping() {
         let origin = PopupPlacement.origin(anchor: item, size: size, screen: screen)
-        XCTAssertEqual([origin.x, origin.y, PopupPlacement.origin(anchor: NSRect(x: 10, y: 1_636, width: 146, height: 24), size: size, screen: screen).x,
-                        PopupPlacement.origin(anchor: item, size: NSSize(width: 301, height: 1_700), screen: screen).y], [2_324, 1_636 - 734 - 5, 6, 1_660 - 1_700 - 2])
+        let actual: [CGFloat] = [
+            origin.x, origin.y,
+            PopupPlacement.origin(anchor: NSRect(x: 10, y: 1_636, width: 146, height: 24), size: size, screen: screen).x,
+            PopupPlacement.origin(anchor: item, size: NSSize(width: 301, height: 1_700), screen: screen).y,
+        ]
+        let expected: [CGFloat] = [2_324.0, CGFloat(1_636 - 734 - 5), 6.0, CGFloat(1_660 - 1_700 - 2)]
+        XCTAssertEqual(actual, expected)
     }
     func testAPopupOnADisplayLeftOfTheMainOneStaysOnThatDisplay() {
         let secondary = NSRect(x: -3_008, y: 0, width: 3_008, height: 1_660), origin = PopupPlacement.origin(anchor: NSRect(x: -700, y: 1_636, width: 116, height: 24), size: size, screen: secondary)
-        XCTAssertTrue([origin.x, origin.y] == [-710, 1_636 - 734 - 5] && secondary.contains(NSRect(origin: origin, size: size))
+        XCTAssertEqual([origin.x, origin.y], [-710.0, CGFloat(1_636 - 734 - 5)])
+        XCTAssertTrue(secondary.contains(NSRect(origin: origin, size: size))
                       && PopupPlacement.origin(anchor: NSRect(x: -10, y: 1_636, width: 116, height: 24), size: size, screen: secondary).x == secondary.maxX - 301 - 6)
     }
     func testTheHoverGraceCoversTheReferencesDiagonalCrossing() {

@@ -547,7 +547,8 @@ final class SettingsWindowTests: XCTestCase {
             let buildsBefore = c2.pageBuildCount, presentsBefore = WindowPresentation.presentCount
             p2.presentSettingsWindow(c2, snapshot: .empty, page: page, module: module)
             XCTAssertTrue(c2.selectedPage == page && (module == nil || c2.openModule == module) && p2.historySizeQueryCount == 1
-                          && SettingsWindowController.shouldRepaint(w2) && [c2.pageBuildCount, WindowPresentation.presentCount] == [buildsBefore + 1, presentsBefore + 1])
+                          && SettingsWindowController.shouldRepaint(w2))
+            XCTAssertEqual([c2.pageBuildCount, WindowPresentation.presentCount], [buildsBefore + 1, presentsBefore + 1])
         }
     }
 

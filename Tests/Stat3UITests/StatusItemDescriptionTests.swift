@@ -35,12 +35,13 @@ final class StatusItemDescriptionTests: XCTestCase {
 
     func testAvailableMenuBarWidthIncludesOwnWidthAndStaysStableAsItemGrows() {
         let compactScreen = NSRect(x: 0, y: 0, width: 1_000, height: 900)
-        for (item, screen, right, expectedWidth, estimated): (NSRect, NSRect, NSRect?, CGFloat, Bool) in [
-            (NSRect(x: 900, y: 945, width: 200, height: 37), notchedScreen, notchRight, 1_100 - 856 - 8, false),
-            (NSRect(x: 1_070, y: 945, width: 30, height: 37), notchedScreen, notchRight, 1_100 - 856 - 8, false),
-            (NSRect(x: 80, y: 945, width: 140, height: 37), compactScreen, .zero, 220 - 8, true),
-            (NSRect(x: 190, y: 945, width: 30, height: 37), compactScreen, nil, 220 - 8, true),
-        ] {
+        let cases: [(NSRect, NSRect, NSRect?, CGFloat, Bool)] = [
+            (NSRect(x: 900, y: 945, width: 200, height: 37), notchedScreen, notchRight, CGFloat(1_100 - 856 - 8), false),
+            (NSRect(x: 1_070, y: 945, width: 30, height: 37), notchedScreen, notchRight, CGFloat(1_100 - 856 - 8), false),
+            (NSRect(x: 80, y: 945, width: 140, height: 37), compactScreen, .zero, CGFloat(220 - 8), true),
+            (NSRect(x: 190, y: 945, width: 30, height: 37), compactScreen, nil, CGFloat(220 - 8), true),
+        ]
+        for (item, screen, right, expectedWidth, estimated) in cases {
             let result = StatusItemController.availableWidth(itemFrame: item, screenFrame: screen, auxiliaryTopRightArea: right)
             XCTAssertEqual(result.estimated, estimated)
             XCTAssertEqual(result.width, expectedWidth, accuracy: 0.001)
@@ -48,13 +49,14 @@ final class StatusItemDescriptionTests: XCTestCase {
     }
 
     func testAvailableMenuBarWidthSupportsRTLAndLeftOfNotchItemsWithoutCollapsing() {
-        for (item, left, right, isRTL, expectedWidth, estimated): (NSRect, NSRect?, NSRect?, Bool, CGFloat, Bool) in [
-            (NSRect(x: 400, y: 945, width: 30, height: 37), notchLeft, notchRight, true, 656 - 400 - 8, false),
-            (NSRect(x: 400, y: 945, width: 180, height: 37), notchLeft, notchRight, true, 656 - 400 - 8, false),
+        let cases: [(NSRect, NSRect?, NSRect?, Bool, CGFloat, Bool)] = [
+            (NSRect(x: 400, y: 945, width: 30, height: 37), notchLeft, notchRight, true, CGFloat(656 - 400 - 8), false),
+            (NSRect(x: 400, y: 945, width: 180, height: 37), notchLeft, notchRight, true, CGFloat(656 - 400 - 8), false),
             (NSRect(x: 100, y: 945, width: 40, height: 37), nil, nil, true, notchedScreen.width * 0.25, true),
-            (NSRect(x: 1_400, y: 945, width: 40, height: 37), .zero, .zero, true, 1_512 - 1_400 - 8, true),
+            (NSRect(x: 1_400, y: 945, width: 40, height: 37), .zero, .zero, true, CGFloat(1_512 - 1_400 - 8), true),
             (NSRect(x: 400, y: 945, width: 80, height: 37), notchLeft, notchRight, false, notchedScreen.width * 0.25, true),
-        ] {
+        ]
+        for (item, left, right, isRTL, expectedWidth, estimated) in cases {
             let result = StatusItemController.availableWidth(itemFrame: item, screenFrame: notchedScreen, auxiliaryTopLeftArea: left, auxiliaryTopRightArea: right, isRTL: isRTL)
             XCTAssertEqual(result.estimated, estimated)
             XCTAssertEqual(result.width, expectedWidth, accuracy: 0.001)
