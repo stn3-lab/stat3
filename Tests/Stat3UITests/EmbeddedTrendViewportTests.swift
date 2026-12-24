@@ -437,7 +437,7 @@ final class EmbeddedTrendViewportTests: XCTestCase {
         var transient: ModulePanelView? = U.modulePanel(.cpu, snapshot: U.cpuSnapshot(), showsTrendViewport: true)
         let (deinitGate, deinitCancelled, deinitTask) = try await startGatedTrend(on: try XCTUnwrap(transient))
         transient = nil
-        XCTAssertTrue(deinitCancelled.withLock { $0.contains(1) }, "isolated deinit cancels active trend fetch")
+        XCTAssertTrue(deinitCancelled.withLock { $0.contains(1) }, "deinit cancels active trend fetch")
         await deinitGate.resume(1, with: ChartReading())
         await deinitTask.value
     }

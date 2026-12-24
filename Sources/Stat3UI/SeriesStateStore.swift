@@ -312,7 +312,10 @@ struct SeriesStateStore {
         for key in evictedSeries { externalSeriesLastSeen[key] = nil }
         counterRates.pruneExternal(now: now, maxAge: externalSeriesStaleness, maxCount: maximumExternalSeries, removedSeries: evictedSeries)
 
-        let liveExternalIdentities = Set((series.keys.map(\.metric) + expectedIntervals.keys.map(\.metric) + counterRates.activeIdentities).filter { Self.isExternal($0.source) })
+        var liveExternalIdentities: Set<MetricIdentity> = []
+        for key in series.keys where Self.isExternal(key.metric.source) { liveExternalIdentities.insert(key.metric) }
+        for key in expectedIntervals.keys where Self.isExternal(key.metric.source) { liveExternalIdentities.insert(key.metric) }
+        for identity in counterRates.activeIdentities where Self.isExternal(identity.source) { liveExternalIdentities.insert(identity) }
         let evictedIdentities = evictionKeys(in: externalIdentityLastSeen, now: now, protected: liveExternalIdentities) {
             ($0.source.rawValue, $0.resource.rawValue, $0.name.rawValue) < ($1.source.rawValue, $1.resource.rawValue, $1.name.rawValue)
         }

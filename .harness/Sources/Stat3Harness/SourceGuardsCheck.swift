@@ -4,7 +4,7 @@ public struct SourceGuardsCheck: HarnessCheck {
     public init() {}
 
     public let id = "source-guards"
-    public let scopes = ["Sources", "scripts", "Resources", "Package.swift"]
+    public let scopes = ["Sources", "Tests", "scripts", "Resources", "Package.swift"]
 
     public static let needles = [
         "NSTask", "posix_spawn", "posix_spawnp", "popen", "system(", "Process(", "fork(", "vfork(",
@@ -84,6 +84,9 @@ public struct SourceGuardsCheck: HarnessCheck {
     private static let inetSocketRegex = try? NSRegularExpression(
         pattern: #"\bsocket\s*\(\s*((?:AF|PF)_INET6?)\b"#
     )
+    private static let swift62SyntaxRegex = try? NSRegularExpression(
+        pattern: #"\b(weak\s+let|isolated\s+deinit)\b"#
+    )
 
     public static let privacyKeyPattern = #"^NS[A-Za-z0-9]+UsageDescription$"#
     public static let privilegedEntitlements: Set<String> = [
@@ -156,6 +159,14 @@ public struct SourceGuardsCheck: HarnessCheck {
             if !SourceGuardsCheck.visualEffectViewAllowlist.contains(path) {
                 findings += visualEffectViewAsserts(in: scan, path: path)
             }
+        }
+
+        let selectedTests = selectedFiles(
+            in: repository, paths: paths, extensions: ["swift"], under: "Tests"
+        )
+        for path in selected + selectedTests {
+            guard let scan = repository.scan(path) else { continue }
+            findings += swiftCompatibilityAsserts(in: scan, path: path)
         }
 
         if paths.isEmpty || !Set(SourceGuardsCheck.namedFiles).isDisjoint(with: selected) {
@@ -272,6 +283,23 @@ public struct SourceGuardsCheck: HarnessCheck {
         regexMatches(SourceGuardsCheck.visualEffectViewRegex, in: scan.structure).map { matched, _ in
             Finding(path: path, line: lineNumber(at: matched.lowerBound, in: scan.structure), message: "raw `NSVisualEffectView` outside Reduce Transparency allowlist",
                     fix: "use `AccessibleMaterialView` so macOS Reduce Transparency switches to an opaque backing, as only allowlisted material wrappers may reference `NSVisualEffectView` directly")
+        }
+    }
+
+    private func swiftCompatibilityAsserts(in scan: SwiftScan, path: String) -> [Finding] {
+        regexMatches(SourceGuardsCheck.swift62SyntaxRegex, in: scan.structure).map { matched, _ in
+            let token = String(scan.structure[matched])
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            let fix = token.hasPrefix("weak")
+                ? "use `weak var` instead of an immutable weak binding for Swift 6.0/6.1 CI compatibility"
+                : "use standard `deinit` instead of an actor-isolated deinitializer for Swift 6.0/6.1 CI compatibility"
+            return Finding(
+                path: path,
+                line: lineNumber(at: matched.lowerBound, in: scan.structure),
+                message: "Swift 6.2-only syntax `\(token)` breaks Swift 6.0/6.1 compatibility",
+                fix: fix
+            )
         }
     }
 

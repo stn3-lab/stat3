@@ -694,7 +694,7 @@ final class OTLPReceiverTests: XCTestCase {
     func testDeinitCleansUpStartedListenerConnectionsAndBatchesStream() async throws {
         let port = try T.freeLoopbackPort()
         var receiver: OTLPReceiver? = OTLPReceiver(port: port, connectionIdleTimeout: 10)
-        weak let weakReceiver = receiver
+        weak var weakReceiver = receiver
         let stream = try XCTUnwrap(receiver?.batches)
         _ = try await T.startReady(try XCTUnwrap(receiver))
         let stalled = try connectStalled(port: port)

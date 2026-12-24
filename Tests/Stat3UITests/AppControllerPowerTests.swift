@@ -225,7 +225,7 @@ final class AppControllerPowerTests: XCTestCase {
         defer { (DS.onThemeChange, DS.onChartStyleChange) = (nil, nil) }
         let d1 = TestMetricSource(label: "1", gateStop: true), d2 = TestMetricSource(label: "2")
         var (deinitApp, deinitFiles): (AppController?, ConfigurationStore) = try await startTwoSources(prefix: "stat3-deinit-restart", first: d1, second: d2) { await d1.didStart }
-        weak let weakApp = deinitApp
+        weak var weakApp = deinitApp
         if let deinitApp { updateSettings(deinitApp, files: deinitFiles) { $0.sampleInterval = .fast } }
         await assertEventually { await d1.didEnterStop }
         let pendingRestart = try XCTUnwrap(deinitApp?.restartTask)
@@ -371,7 +371,7 @@ final class AppControllerPowerTests: XCTestCase {
             (NSApp.appearance, DS.Color.increaseContrastOverride) = (NSAppearance(named: .aqua), false)
             let files = ConfigurationStore(directory: try U.tempDirectory(prefix: "stat3-safemode-env", in: self)), workspace = NotificationCenter()
             var safeApp: AppController? = AppController(files: files, machine: .intel(machine: "x86_64"), workspaceNotificationCenter: workspace)
-            weak let weakApp = safeApp
+            weak var weakApp = safeApp
             safeApp?.start()
             XCTAssertTrue(safeApp?.surfaces.safeModeReason != nil && safeApp?.appearanceObservation != nil)
             assertDisplayEnvRefreshes(try XCTUnwrap(safeApp), workspace: workspace, context: "safe mode")

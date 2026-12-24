@@ -926,4 +926,44 @@ final class SourceGuardsTests: XCTestCase {
             $0.path == "Sources/Stat3UI/Resources/zh-Hans.json" && $0.message.contains("missing")
         })
     }
+
+    func testSwift62SyntaxGuardForSourcesAndTests() throws {
+        let tree = try FixtureTree(files: CleanTree.files)
+        defer { tree.destroy() }
+
+        for (path, code, expected) in [
+            ("Sources/Stat3UI/Compat.swift", "final class Box { isolated deinit {} }", "`isolated deinit`"),
+            ("Sources/Stat3UI/Compat.swift", "func f(_ x: AnyObject) { weak let r = x; _ = r }", "`weak let`"),
+            ("Tests/Stat3UITests/CompatTests.swift", "func f(_ x: AnyObject) { weak\n    let r = x; _ = r }", "`weak let`"),
+            ("Tests/Stat3UITests/CompatTests.swift", "final class Helper { isolated\n    deinit {} }", "`isolated deinit`"),
+        ] {
+            try tree.write(path, code + "\n")
+            XCTAssertTrue(
+                findings(in: tree).contains { $0.path == path && $0.message.contains(expected) },
+                "expected finding containing `\(expected)` in \(path) for:\n\(code)"
+            )
+            try tree.remove(path)
+        }
+
+        // Comments and string literals must not false-positive in Sources/ or Tests/.
+        try tree.write(
+            "Sources/Stat3UI/Compat.swift",
+            """
+            // Avoid weak let and isolated deinit in Swift 6.0/6.1
+            let note = "weak let isolated deinit"
+            final class Safe {
+                weak var ref: AnyObject?
+                deinit {}
+            }
+            """
+        )
+        try tree.write(
+            "Tests/Stat3UITests/CompatTests.swift",
+            """
+            /* weak let x = y; isolated deinit {} */
+            let message = "isolated deinit and weak let in fixture"
+            """
+        )
+        XCTAssertTrue(findings(in: tree).isEmpty, findings(in: tree).map(\.description).joined(separator: "\n"))
+    }
 }
