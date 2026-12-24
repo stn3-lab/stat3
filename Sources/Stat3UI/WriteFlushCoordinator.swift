@@ -51,7 +51,25 @@ struct PendingWriteBuffer {
 
     mutating func trim(to limit: Int) {
         guard limit > 0, samples.count > limit else { return }
-        samples.removeFirst(samples.count - limit)
+        let excess = samples.count - limit
+        let externalCount = samples.reduce(0) { $0 + ($1.series.metric.source != "local" ? 1 : 0) }
+        var externalToDrop = min(excess, externalCount)
+        var localToDrop = excess - externalToDrop
+        var kept: [Sample] = []
+        kept.reserveCapacity(limit)
+        for sample in samples {
+            if sample.series.metric.source != "local" {
+                if externalToDrop > 0 {
+                    externalToDrop -= 1
+                    continue
+                }
+            } else if localToDrop > 0 {
+                localToDrop -= 1
+                continue
+            }
+            kept.append(sample)
+        }
+        samples = kept
         indicesBySeries.removeAll(keepingCapacity: true)
         var activeMetrics: Set<MetricIdentity> = [], activeSeries: Set<SeriesKey> = []
         for (index, sample) in samples.enumerated() {
@@ -77,6 +95,7 @@ struct PendingWriteBuffer {
 struct WriteFlushCoordinator {
     private struct ResourceKey: Hashable { let source: SourceID, resource: ResourceID }
     private static let minimumFailedFlushRetryInterval: TimeInterval = 30
+    private static let minimumAutomaticFlushIntervalCap: TimeInterval = 30
 
     let maintenanceInterval: TimeInterval
     let writeFlushInterval: TimeInterval
@@ -88,7 +107,7 @@ struct WriteFlushCoordinator {
 
     private(set) var buffer = PendingWriteBuffer()
     private var registeredSources: Set<SourceID> = [], registeredResources: Set<ResourceKey> = []
-    private var batchesSinceMaintenance = 0, lastMaintenanceAt: Date = .distantPast, lastFailedFlushAt: Date?
+    private var batchesSinceMaintenance = 0, lastMaintenanceAt: Date = .distantPast, lastFailedFlushAt: Date?, lastFlushAt: Date?
     private(set) var storeRegisterCalls = 0, storeFlushCalls = 0, storeFlushAttempts = 0, storeMaintenanceCalls = 0
 
     init(
@@ -107,6 +126,9 @@ struct WriteFlushCoordinator {
     }
 
     var pendingWriteSampleCount: Int { buffer.sampleCount }
+    private var minimumAutomaticFlushInterval: TimeInterval {
+        writeFlushInterval > 0 ? min(writeFlushInterval, Self.minimumAutomaticFlushIntervalCap) : 0
+    }
     private var failedFlushRetryInterval: TimeInterval {
         writeFlushInterval > 0 ? max(writeFlushInterval, Self.minimumFailedFlushRetryInterval) : Self.minimumFailedFlushRetryInterval
     }
@@ -118,6 +140,7 @@ struct WriteFlushCoordinator {
 
     mutating func clearAllState() {
         clearBuffer()
+        lastFlushAt = nil
         registeredSources.removeAll()
         registeredResources.removeAll()
     }
@@ -143,11 +166,14 @@ struct WriteFlushCoordinator {
         batchesSinceMaintenance += 1
         if now < lastMaintenanceAt { lastMaintenanceAt = now }
         if let failedAt = lastFailedFlushAt, now < failedAt { lastFailedFlushAt = now }
+        if let flushedAt = lastFlushAt, now < flushedAt { lastFlushAt = now }
         let maintenanceDue = batchesSinceMaintenance >= AppCoordinator.maintenanceBatchThreshold
             && now.timeIntervalSince(lastMaintenanceAt) >= maintenanceInterval
         let retryBackoffActive = lastFailedFlushAt.map { now.timeIntervalSince($0) < failedFlushRetryInterval } ?? false
+        let autoFlushCooldownActive = minimumAutomaticFlushInterval > 0
+            && (lastFlushAt.map { now.timeIntervalSince($0) < minimumAutomaticFlushInterval } ?? false)
         let flushDue = maintenanceDue
-            || (!retryBackoffActive && (
+            || (!retryBackoffActive && !autoFlushCooldownActive && (
                 writeFlushInterval <= 0
                 || buffer.sampleCount >= writeFlushSampleThreshold
                 || (buffer.oldestBufferedAt.map { now.timeIntervalSince($0) >= writeFlushInterval } ?? false)
@@ -179,6 +205,7 @@ struct WriteFlushCoordinator {
             }
             buffer.clear()
             lastFailedFlushAt = nil
+            lastFlushAt = now
             storeFlushCalls += 1
             storeError = nil
             return true

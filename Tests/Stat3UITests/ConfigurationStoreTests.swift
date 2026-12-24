@@ -227,7 +227,7 @@ final class ConfigurationStoreTests: XCTestCase {
         try writeSparseFile(at: store.configurationURL, bytes: ConfigurationStore.maxConfigurationBytes + 1)
         _ = try assertQuarantinedConfig()
         try writeSparseFile(at: store.settingsURL, bytes: ConfigurationStore.maxSettingsBytes + 1)
-        try assertQuarantinedSettings(expectedCount: 3)
+        try assertQuarantinedSettings(expectedCount: 2) // FileQuarantine.maxRetainedBackups prunes the oldest backup
 
         try FileManager.default.createDirectory(at: store.declarationsDirectory, withIntermediateDirectories: true)
         try writeSparseFile(at: store.declarationsDirectory.appendingPathComponent("a-oversized.json"), bytes: ConfigurationStore.maxDeclarationBytes + 1)
@@ -299,6 +299,64 @@ final class ConfigurationStoreTests: XCTestCase {
         let legacy = store.loadSettings()
         XCTAssertEqual(legacy.theme, .orchid)
         XCTAssertEqual(legacy.otlpPort, 14_318)
+    }
+
+    func testSymlinkFilesAreRejectedAndCreatedPathsUseRestrictivePermissions() throws {
+        func mode(of url: URL) throws -> Int {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            return ((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        }
+
+        // 1. Created directories get 0700 and written JSON files (settings, configuration, backups) get 0600.
+        let privateDir = directory.appendingPathComponent("private-stat3", isDirectory: true)
+        let privateStore = ConfigurationStore(directory: privateDir)
+        try privateStore.saveSettings(UserSettings(theme: .reef))
+        try privateStore.saveConfiguration(.factory)
+        let declDir = try privateStore.ensureDeclarationsDirectory()
+        let backupURL = directory.appendingPathComponent("private-backup.json")
+        try ConfigurationBackup(settings: UserSettings(theme: .reef), configuration: .factory).write(to: backupURL)
+
+        XCTAssertEqual(try mode(of: privateDir), 0o700)
+        XCTAssertEqual(try mode(of: declDir), 0o700)
+        XCTAssertEqual(try mode(of: privateStore.settingsURL), 0o600)
+        XCTAssertEqual(try mode(of: privateStore.configurationURL), 0o600)
+        XCTAssertEqual(try mode(of: backupURL), 0o600)
+
+        // 2. Symlinks are rejected cleanly (O_NOFOLLOW) without following or quarantining targets.
+        let externalDir = try UITestSupport.tempDirectory(prefix: "stat3-symlink-targets", in: self)
+        let targetSettings = externalDir.appendingPathComponent("settings.json")
+        let targetConfig = externalDir.appendingPathComponent("configuration.json")
+        let targetDecl = externalDir.appendingPathComponent("decl.json")
+        let targetBackup = externalDir.appendingPathComponent("backup.json")
+
+        let externalStore = ConfigurationStore(directory: externalDir)
+        try externalStore.saveSettings(UserSettings(theme: .orchid))
+        var customConfig = Configuration.factory
+        customConfig.setLayout(SurfaceLayout(surface: .dock, cards: []))
+        try externalStore.saveConfiguration(customConfig)
+        try JSONEncoder().encode(sampleDeclaration()).write(to: targetDecl)
+        try ConfigurationBackup(settings: UserSettings(theme: .orchid), configuration: customConfig).write(to: targetBackup)
+
+        let symlinkStore = ConfigurationStore(directory: try UITestSupport.tempDirectory(prefix: "stat3-symlinks", in: self))
+        try FileManager.default.createDirectory(at: symlinkStore.declarationsDirectory, withIntermediateDirectories: true)
+        let linkedDecl = symlinkStore.declarationsDirectory.appendingPathComponent("linked.json")
+        let linkedBackup = symlinkStore.directory.appendingPathComponent("linked-backup.json")
+        for (link, target) in [
+            (symlinkStore.settingsURL, targetSettings),
+            (symlinkStore.configurationURL, targetConfig),
+            (linkedDecl, targetDecl),
+            (linkedBackup, targetBackup),
+        ] {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        }
+
+        XCTAssertEqual(symlinkStore.loadSettings(), .factory, "symlinked settings.json must be rejected")
+        XCTAssertEqual(symlinkStore.loadConfiguration().layout(for: .dock)?.cards.count, Configuration.factory.layout(for: .dock)?.cards.count,
+                       "symlinked configuration.json must be rejected")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetSettings.path) && FileManager.default.fileExists(atPath: targetConfig.path))
+        let declLoad = symlinkStore.loadDeclarations()
+        XCTAssertTrue(declLoad.declarations.isEmpty && declLoad.rejected.map(\.file) == ["linked.json"])
+        assertBackupInvalid { try ConfigurationBackup.decoded(contentsOf: linkedBackup) }
     }
 }
 

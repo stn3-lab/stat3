@@ -550,6 +550,41 @@ final class AppControllerPowerTests: XCTestCase {
             await assertEventually("sleep while already paused must still flush buffered writes") { latestOnDisk(otlpKey) == 77.0 }
         }
     }
+
+    func testDisplaySleepStopsPopupProcessTimerAndWakeResumesWhenVisibleAndUnpaused() async throws {
+        let source = TestMetricSource(processes: U.sampleProcesses())
+        try await withStartedApp(prefix: "stat3-display-sleep-process-timer", source: source) { app, _, workspace, _ in
+            app.togglePopup()
+            XCTAssertTrue(app.surfaces.popup.isVisible)
+            app.surfaces.popup.clickCard(1) // CPU card opens a secondary detail panel with live process rows.
+            XCTAssertTrue(app.surfaces.popup.panels.hasSecondary && app.surfaces.popup.panels.hasActiveProcessTimer)
+
+            // Display sleep stops repeating 2 s processTimer without flipping user-visible paused chrome.
+            U.post(workspace, NSWorkspace.screensDidSleepNotification)
+            XCTAssertTrue(app.isSuspendedForPower && app.surfaces.popup.panels.hasSecondary)
+            XCTAssertFalse(app.surfaces.popup.panels.hasActiveProcessTimer)
+            XCTAssertFalse(app.surfaces.popup.isPaused)
+
+            // Display wake resumes processTimer cleanly while detail panel is still open and unpaused.
+            U.post(workspace, NSWorkspace.screensDidWakeNotification)
+            XCTAssertTrue(!app.isSuspendedForPower && app.surfaces.popup.panels.hasActiveProcessTimer)
+
+            // If user manually paused before wake, processTimer must remain stopped after wake until unpaused.
+            app.togglePause()
+            XCTAssertFalse(app.surfaces.popup.panels.hasActiveProcessTimer)
+            U.post(workspace, NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification)
+            XCTAssertFalse(app.surfaces.popup.panels.hasActiveProcessTimer)
+            app.togglePause()
+            XCTAssertTrue(app.surfaces.popup.panels.hasActiveProcessTimer)
+
+            // Closing the popup while asleep must not re-arm processTimer on wake.
+            U.post(workspace, NSWorkspace.screensDidSleepNotification)
+            XCTAssertFalse(app.surfaces.popup.panels.hasActiveProcessTimer)
+            app.surfaces.popup.close()
+            U.post(workspace, NSWorkspace.screensDidWakeNotification)
+            XCTAssertFalse(app.surfaces.popup.panels.hasActiveProcessTimer)
+        }
+    }
 }
 
 /// Safe mode: note replacement, hidden control bar, status item VoiceOver reset, collector suppression, and edit teardown.

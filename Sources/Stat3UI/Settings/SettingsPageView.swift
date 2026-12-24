@@ -25,6 +25,7 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
     var catalogSearch: [PopupModule: String] = [:], showAllCatalogs: Set<PopupModule> = []
     var edgeDemoBeat: EdgeDemoBeat = .hover, loginItemError: (status: LoginItemStatus, message: String)?
     var otlpGuideCommand = "", liveUpdater: (() -> Void)?
+    var currentEventType: () -> NSEvent.EventType? = { NSApp?.currentEvent?.type }
     weak var dockMetricPopup: NSPopUpButton?, dockSecondaryMetricPopup: NSPopUpButton?
     let observers = ObserverBag()
 
@@ -300,9 +301,13 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
     func cardTitle(_ card: Card) -> String { currentSnapshot.resolvedTitle(explicit: card.primaryChart?.title ?? card.title, ref: card.primaryChart?.metrics.first) }
     func surfaceLayout(_ surface: SurfaceKind) -> SurfaceLayout { currentConfiguration.layout(for: surface) ?? SurfaceLayout(surface: surface) }
     func updateLayout(_ layout: SurfaceLayout) { controller?.applyLayout(layout) }
-    func commit(_ mutate: (inout UserSettings) -> Void) {
+    func commit(_ mutate: (inout UserSettings) -> Void, persist: Bool = true) {
         mutate(&settings)
-        controller?.applySettings(settings)
+        if persist { controller?.applySettings(settings) }
+        else { controller?.previewSettings(settings) }
+    }
+    static func shouldPersistSliderChange(eventType: NSEvent.EventType?) -> Bool {
+        eventType != .leftMouseDown && eventType != .leftMouseDragged
     }
     func scanSeriesCatalog(matching predicate: (MetricName) -> Bool, idAttribute: String,
                            titleFor: (ChartSeries, String) -> String = { _, id in id }) -> [(id: String, title: String)] {
@@ -376,7 +381,7 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
             actionButton("settings.configuration.export", id: "general.export") { [weak self] in
                 self?.runBackupPanel(open: false, failedKey: "settings.configuration.exportFailed") { url in
                     guard let self else { return }
-                    try ConfigurationBackup(settings: self.settings, configuration: self.currentConfiguration).encoded().write(to: url, options: .atomic)
+                    try ConfigurationBackup(settings: self.settings, configuration: self.currentConfiguration).write(to: url)
                     self.controller?.setBackupStatus("settings.configuration.exported")
                 }
             },

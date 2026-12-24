@@ -170,6 +170,9 @@ final class SurfacePresenter {
         popup.setPaused(paused)
         if !isSafeMode { edgeStripStorage?.setPaused(paused) }
     }
+    func setSuspendedForPower(_ suspended: Bool) {
+        popup.setSuspendedForPower(suspended)
+    }
     func clampOpenWindowsToScreens() {
         guard let window = settingsWindow?.window, window.isVisible else { return }
         let screens = ([NSScreen.main].compactMap { $0 } + NSScreen.screens).map(\.visibleFrame)

@@ -134,7 +134,9 @@ public final class AppController {
         (DS.onThemeChange, DS.onChartStyleChange) = (nil, nil)
         cancelTimersAndObservers()
         (suspendedPowerCauses, hasDeferredSurfaceUpdate, hasDeferredEnvironmentUpdate) = ([], false, false)
+        session.flushPendingSettingsIfNeeded()
         surfaces.closeAll()
+        surfaces.setSuspendedForPower(false)
         _ = detachCoordinator()
     }
 
@@ -263,8 +265,11 @@ public final class AppController {
         if name == NSWorkspace.willSleepNotification, wasPaused { enqueueCoordinatorCommand { _ = await $0.flush() } }
         if name == NSWorkspace.didWakeNotification, let receiver = otlpReceiver { enqueueCoordinatorCommand { _ in await receiver.recoverAfterWake() } }
         let nowSuspended = isSuspendedForPower
-        if nowSuspended, !wasSuspended { invalidateFreshnessTimer() }
-        else if !nowSuspended, wasSuspended {
+        if nowSuspended, !wasSuspended {
+            invalidateFreshnessTimer()
+            surfaces.setSuspendedForPower(true)
+        } else if !nowSuspended, wasSuspended {
+            surfaces.setSuspendedForPower(false)
             if hasDeferredEnvironmentUpdate {
                 let syncSnapshot = hasDeferredSurfaceUpdate
                 (hasDeferredSurfaceUpdate, hasDeferredEnvironmentUpdate) = (false, false)
@@ -407,7 +412,10 @@ public final class AppController {
         case .selectPage(let page): persistSettingsPage(page)
         case .editPopup: editPopupLayout()
         case .updateLayout(let layout): applyLayout(layout)
-        case .willShow, .visibilityDidChange: break
+        case .previewSettings(let updated): updateSettings(updated, persist: false)
+        case .visibilityDidChange:
+            if !surfaces.isSettingsVisible { session.flushPendingSettingsIfNeeded() }
+        case .willShow: break
         }
     }
 
@@ -469,7 +477,7 @@ public final class AppController {
         surfaces.presentSettingsWindow(controller, snapshot: snapshot, page: page, module: module)
     }
 
-    func updateSettings(_ updated: UserSettings) {
+    func updateSettings(_ updated: UserSettings, persist: Bool = true) {
         var updated = updated
         updated.otlpPort = UserSettings.clampedOTLPPort(updated.otlpPort)
         let previously = settings, wasPaused = effectivePaused
@@ -477,7 +485,7 @@ public final class AppController {
         let themeChanged = updated.theme != previously.theme || updated.chartStyle != previously.chartStyle
         let appearanceChanged = updated.appearance != previously.appearance, languageChanged = updated.language != previously.language
         let publicIP = updated.panelSettings(for: .network).showsPublicIP
-        session.setSettings(updated)
+        session.setSettings(updated, persist: persist)
         applySettings(themeChanged: themeChanged, appearanceChanged: appearanceChanged)
         surfaces.settingsWindow?.syncSettings(settings, deferLanguageRebuild: languageChanged)
         if updated.collectionPaused != previously.collectionPaused { syncPauseState(wasPaused: wasPaused) }

@@ -223,4 +223,74 @@ final class SettingsLiveUpdateTests: XCTestCase {
             XCTAssertEqual(h.writeCount, 0)
         }
     }
+
+    func testEdgeStripOffsetSliderDragUpdatesLivePreviewAndStripWithoutWritingDiskUntilMouseUp() throws {
+        try U.withSettingsApp(prefix: "stat3-slider-drag", page: .edgeStrip, configure: {
+            ($0.edgeStripEnabled, $0.edgeStripEdge, $0.edgeStripOffset) = (true, .right, 0.5)
+        }, in: self) { app, files, edgePage in
+            let slider = try XCTUnwrap(U.sliderLabeled("settings.edge.offset", in: edgePage))
+            let stage = try XCTUnwrap(U.views(of: EdgePreviewView.self, in: edgePage).first)
+            let strip = try XCTUnwrap(app.surfaces.edgeStripStorage)
+            var currentEvent: NSEvent.EventType? = .leftMouseDown
+            edgePage.currentEventType = { currentEvent }
+
+            // Delete settings.json so any unexpected disk write during drag is caught immediately.
+            try FileManager.default.removeItem(at: files.settingsURL)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: files.settingsURL.path))
+
+            slider.doubleValue = 0.55
+            U.trigger(slider)
+            currentEvent = .leftMouseDragged
+            for step in [0.60, 0.68, 0.75, 0.80] {
+                slider.doubleValue = step
+                U.trigger(slider)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: files.settingsURL.path), "dragging slider must not write settings.json")
+                XCTAssertEqual(stage.offset, step, accuracy: 0.0001)
+                XCTAssertEqual(strip.offset, step, accuracy: 0.0001)
+            }
+            XCTAssertTrue(U.texts(in: edgePage).contains("80%"))
+
+            // Mouse-up commits once to settings.json.
+            currentEvent = .leftMouseUp
+            slider.doubleValue = 0.80
+            U.trigger(slider)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: files.settingsURL.path))
+            XCTAssertEqual(files.loadSettings().edgeStripOffset, 0.80, accuracy: 0.0001)
+
+            // Non-drag / programmatic changes commit immediately.
+            currentEvent = nil
+            slider.doubleValue = 0.25
+            U.trigger(slider)
+            XCTAssertEqual(files.loadSettings().edgeStripOffset, 0.25, accuracy: 0.0001)
+            XCTAssertEqual(stage.offset, 0.25, accuracy: 0.0001)
+            XCTAssertEqual(strip.offset, 0.25, accuracy: 0.0001)
+
+            // Closing the Settings window mid-drag flushes the unpersisted preview offset to settings.json.
+            try FileManager.default.removeItem(at: files.settingsURL)
+            currentEvent = .leftMouseDragged
+            slider.doubleValue = 0.62
+            U.trigger(slider)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: files.settingsURL.path))
+            app.surfaces.settingsWindow?.window?.close()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: files.settingsURL.path), "closing Settings mid-drag must persist pending slider offset")
+            XCTAssertEqual(files.loadSettings().edgeStripOffset, 0.62, accuracy: 0.0001)
+        }
+
+        // Stopping AppController mid-drag also flushes unpersisted slider preview changes to settings.json.
+        let (app, files) = try U.appController(prefix: "stat3-slider-stop-flush", configure: {
+            ($0.edgeStripEnabled, $0.edgeStripEdge, $0.edgeStripOffset) = (true, .right, 0.5)
+        }, in: self)
+        app.start()
+        app.showSettings(page: .edgeStrip)
+        let edgePage = try XCTUnwrap(app.settingsPageView)
+        let slider = try XCTUnwrap(U.sliderLabeled("settings.edge.offset", in: edgePage))
+        edgePage.currentEventType = { .leftMouseDragged }
+        try FileManager.default.removeItem(at: files.settingsURL)
+        slider.doubleValue = 0.73
+        U.trigger(slider)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.settingsURL.path))
+        app.stop()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.settingsURL.path), "stopping AppController mid-drag must persist pending slider offset")
+        XCTAssertEqual(files.loadSettings().edgeStripOffset, 0.73, accuracy: 0.0001)
+    }
 }

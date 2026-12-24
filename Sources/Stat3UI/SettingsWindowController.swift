@@ -12,6 +12,7 @@ enum SettingsAction {
     case selectPage(SettingsWindowController.Page)
     case editPopup
     case updateLayout(SurfaceLayout)
+    case previewSettings(UserSettings)
     case willShow
     case visibilityDidChange
 }
@@ -229,6 +230,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// Applies `UserSettings` mutated outside Settings (e.g. popup pause, edge-strip drag) without re-firing `onChange`.
     func syncSettings(_ updated: UserSettings, deferLanguageRebuild: Bool = false) {
         if updated != settings { applySettings(updated, notify: false, deferLanguageRebuild: deferLanguageRebuild) }
+    }
+
+    /// Updates live UI surfaces for a continuous control (e.g. slider drag) without committing to disk until mouse-up.
+    func previewSettings(_ updated: UserSettings) {
+        settings = updated
+        onAction?(.previewSettings(updated))
+        if Self.shouldRepaint(window), pageView != nil { refreshInPlace() }
     }
 
     func applySettings(_ updated: UserSettings, notify: Bool = true, deferLanguageRebuild: Bool = false) {

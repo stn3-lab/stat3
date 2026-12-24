@@ -37,7 +37,7 @@ final class PopupController {
     private(set) var selectedCardIndex: Int?, safeModeReason: String?
     nonisolated(unsafe) private(set) var keyMonitor: Any?
     private(set) var undoStack: [SurfaceLayout] = [], redoStack: [SurfaceLayout] = []
-    private(set) var lastSnapshot: AppSnapshot = .empty, isEditing = false, isPaused = false, libraryScopeModule: PopupModule?, library: ControlLibraryWindow?
+    private(set) var lastSnapshot: AppSnapshot = .empty, isEditing = false, isPaused = false, isSuspendedForPower = false, libraryScopeModule: PopupModule?, library: ControlLibraryWindow?
     private var sourceStopped = false, libraryVisible = false, isClosing = false
     private var drilledMetricCard: Card?, drilldownHistoryWindow: HistoryWindow = .hour
     private weak var anchorButton: NSStatusBarButton?
@@ -112,7 +112,18 @@ final class PopupController {
         content?.setPaused(paused)
         if paused { panels.stopProcesses(prewarm: true, clearCache: true) }
         if drilldown == nil { rebuildAndPosition(ifVisible: true) }
-        guard !paused, safeModeReason == nil else { return }
+        guard !paused, !isSuspendedForPower, safeModeReason == nil else { return }
+        if panels.hasSecondary { panels.startProcessRefresh() }
+        else if let modulePanel = drilldown?.panel, panel.isVisible { panels.refreshDrilldownProcesses(modulePanel, force: true) }
+    }
+    func setSuspendedForPower(_ suspended: Bool) {
+        guard isSuspendedForPower != suspended else { return }
+        isSuspendedForPower = suspended
+        if suspended {
+            panels.stopProcesses(prewarm: true)
+            return
+        }
+        guard !isPaused, safeModeReason == nil else { return }
         if panels.hasSecondary { panels.startProcessRefresh() }
         else if let modulePanel = drilldown?.panel, panel.isVisible { panels.refreshDrilldownProcesses(modulePanel, force: true) }
     }

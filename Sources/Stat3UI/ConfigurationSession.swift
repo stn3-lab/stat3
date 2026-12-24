@@ -38,6 +38,7 @@ final class ConfigurationSession {
     let files: ConfigurationStore
     private(set) var configuration: Configuration, settings: UserSettings, declarationLoad: DeclarationLoad
     private(set) var lastSaveError: String?
+    private(set) var hasUnpersistedSettings = false
 
     init(files: ConfigurationStore = ConfigurationStore()) {
         self.files = files
@@ -58,7 +59,13 @@ final class ConfigurationSession {
     /// Installs the built-in Local AI preset on request, then reloads declarations so UI reflects it immediately.
     @discardableResult
     func installLocalAIPreset() -> LocalAIPresetInstall? {
+        _ = try? files.ensureDeclarationsDirectory()
         guard let outcome = try? LocalAIPreset.install(in: declarationsDirectory) else { return nil }
+        let presetURL = declarationsDirectory.appendingPathComponent(LocalAIPreset.fileName)
+        var status = stat()
+        let isRegular = presetURL.withUnsafeFileSystemRepresentation { ptr in ptr.map { lstat($0, &status) == 0 } ?? false }
+            && (status.st_mode & S_IFMT) == S_IFREG
+        if isRegular { _ = try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: presetURL.path) }
         declarationLoad = files.loadDeclarations()
         let installed = DeclaredChartInstaller.install(declarationLoad.declarations, into: configuration)
         configuration = installed.configuration
@@ -76,7 +83,15 @@ final class ConfigurationSession {
         mutate(&settings)
         persistSettings()
     }
-    func setSettings(_ settings: UserSettings) { updateSettings { $0 = settings } }
+    func setSettings(_ settings: UserSettings, persist: Bool = true) {
+        self.settings = settings
+        if persist { persistSettings() } else { hasUnpersistedSettings = true }
+    }
+    @discardableResult
+    func flushPendingSettingsIfNeeded() -> Bool {
+        guard hasUnpersistedSettings else { return true }
+        return persistSettings()
+    }
 
     @discardableResult
     private func persistConfiguration() -> Bool {
@@ -95,6 +110,7 @@ final class ConfigurationSession {
         do {
             try files.saveSettings(settings)
             lastSaveError = nil
+            hasUnpersistedSettings = false
             return true
         } catch {
             lastSaveError = String(describing: error)

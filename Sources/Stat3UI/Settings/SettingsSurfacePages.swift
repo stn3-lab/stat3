@@ -109,8 +109,8 @@ extension SettingsPageView {
         addSection("settings.group.position", rows: [
             settingChoice("settings.edge.direction", \.edgeStripEdge) { _ in refreshStage() },
             display,
-            offsetSliderRow { [weak self] value in
-                self?.commit { $0.edgeStripOffset = value }
+            offsetSliderRow { [weak self] value, persist in
+                self?.commit({ $0.edgeStripOffset = value }, persist: persist)
                 refreshStage()
             },
             settingSwitch("settings.edge.autoHideFullScreen", \.autoHideInFullScreen),
@@ -142,7 +142,7 @@ extension SettingsPageView {
     }
     private static func formattedEdgeOffset(_ value: Double) -> String { "\(Int((UserSettings.clampedEdgeStripOffset(value) * 100).rounded()))%" }
 
-    private func offsetSliderRow(onChange: @escaping (Double) -> Void) -> NSView {
+    private func offsetSliderRow(onChange: @escaping (Double, Bool) -> Void) -> NSView {
         let title = L10n.shared.text("settings.edge.offset"), clamped = UserSettings.clampedEdgeStripOffset(settings.edgeStripOffset)
         let slider = NSSlider(), percent = makeSettingsLabel(Self.formattedEdgeOffset(clamped), font: DS.Font.headerDetail, color: DS.Color.secondaryLabel)
         (slider.minValue, slider.maxValue, slider.doubleValue, slider.isContinuous, slider.numberOfTickMarks, slider.tickMarkPosition, slider.allowsTickMarkValuesOnly) = (0, 1, clamped, true, 3, .below, false)
@@ -150,10 +150,11 @@ extension SettingsPageView {
         slider.pin(width: 160)
         percent.alignment = TextDraw.trailingAlignment(isRTL: isRTL)
         percent.pin(width: 38)
-        bindAction(slider, key: "settings.edge.offset") { sender in
-            guard let slider = sender as? NSSlider else { return }
-            percent.stringValue = Self.formattedEdgeOffset(slider.doubleValue)
-            onChange(slider.doubleValue)
+        bindAction(slider, key: "settings.edge.offset") { [weak self] sender in
+            guard let self, let slider = sender as? NSSlider else { return }
+            let value = UserSettings.clampedEdgeStripOffset(slider.doubleValue)
+            percent.stringValue = Self.formattedEdgeOffset(value)
+            onChange(value, Self.shouldPersistSliderChange(eventType: self.currentEventType()))
         }
         syncControl(slider) { [weak percent] page, slider in
             let target = UserSettings.clampedEdgeStripOffset(page.settings.edgeStripOffset), text = Self.formattedEdgeOffset(target)

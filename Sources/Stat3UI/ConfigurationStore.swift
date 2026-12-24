@@ -11,8 +11,9 @@ public struct ConfigurationBackup: Codable, Sendable {
         (self.version, self.settings, self.configuration) = (Self.currentVersion, settings, configuration)
     }
     public func encoded() throws -> Data { try BoundedJSON.encode(self) }
+    public func write(to url: URL) throws { try BoundedJSON.writeJSON(self, to: url, createDirectory: true) }
     public static func decoded(contentsOf url: URL) throws -> ConfigurationBackup {
-        do { return try decoded(from: try BoundedJSON.read(at: url, maxBytes: maxFileBytes)) }
+        do { return try decoded(from: try BoundedJSON.readJSON(at: url, maxBytes: maxFileBytes)) }
         catch is BoundedJSON.ReadError { throw ConfigurationBackupError.invalid }
     }
     public static func decoded(from data: Data) throws -> ConfigurationBackup {
@@ -40,6 +41,25 @@ public struct ConfigurationStore: Sendable {
     public var settingsURL: URL { directory.appendingPathComponent("settings.json") }
     public var declarationsDirectory: URL { directory.appendingPathComponent("declarations", isDirectory: true) }
 
+    public static func ensurePrivateDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        var status = stat()
+        let isDir = url.withUnsafeFileSystemRepresentation { ptr in ptr.map { lstat($0, &status) == 0 } ?? false }
+            && (status.st_mode & S_IFMT) == S_IFDIR
+        if isDir {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+    }
+
+    @discardableResult
+    public func ensureDeclarationsDirectory() throws -> URL {
+        try Self.ensurePrivateDirectory(directory)
+        try Self.ensurePrivateDirectory(declarationsDirectory)
+        return declarationsDirectory
+    }
+
     /// Reads every `*.json` in `declarations/`. Any file with issues is rejected whole.
     public func loadDeclarations() -> DeclarationLoad {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: declarationsDirectory.path) else { return .empty }
@@ -49,7 +69,7 @@ public struct ConfigurationStore: Sendable {
         }
         for name in names.filter({ $0.hasSuffix(".json") }).sorted() {
             do {
-                let data = try BoundedJSON.read(at: declarationsDirectory.appendingPathComponent(name), maxBytes: Self.maxDeclarationBytes)
+                let data = try BoundedJSON.readJSON(at: declarationsDirectory.appendingPathComponent(name), maxBytes: Self.maxDeclarationBytes)
                 let declaration = try JSONDecoder().decode(SourceDeclaration.self, from: data)
                 let origins = declaration.charts.map { DeclaredChartInstaller.origin(source: declaration.source, chart: $0) }
                 let issues = declaration.issues() + origins.filter(seen.contains).map {
@@ -67,14 +87,20 @@ public struct ConfigurationStore: Sendable {
     }
 
     public func loadConfiguration() -> Configuration { loadOrQuarantine(Configuration.self, from: configurationURL, maxBytes: Self.maxConfigurationBytes) { _, v in v.isValid } ?? .factory }
-    public func saveConfiguration(_ configuration: Configuration) throws { try BoundedJSON.write(configuration, to: configurationURL) }
+    public func saveConfiguration(_ configuration: Configuration) throws {
+        try Self.ensurePrivateDirectory(directory)
+        try BoundedJSON.writeJSON(configuration, to: configurationURL)
+    }
     public func loadSettings() -> UserSettings { loadOrQuarantine(UserSettings.self, from: settingsURL, maxBytes: Self.maxSettingsBytes) { data, _ in BoundedJSON.supportsSettingsSchema(data) } ?? .factory }
-    public func saveSettings(_ settings: UserSettings) throws { try BoundedJSON.write(settings, to: settingsURL) }
+    public func saveSettings(_ settings: UserSettings) throws {
+        try Self.ensurePrivateDirectory(directory)
+        try BoundedJSON.writeJSON(settings, to: settingsURL)
+    }
 
     private func loadOrQuarantine<T: Decodable>(_ type: T.Type, from url: URL, maxBytes: Int, validate: (Data, T) -> Bool) -> T? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            let data = try BoundedJSON.read(at: url, maxBytes: maxBytes)
+            let data = try BoundedJSON.readJSON(at: url, maxBytes: maxBytes)
             if let value = try? JSONDecoder().decode(type, from: data), validate(data, value) { return value }
         } catch BoundedJSON.ReadError.unreadable { return nil }
         catch {}
@@ -98,20 +124,79 @@ private enum BoundedJSON {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(value)
     }
-    static func write(_ value: some Encodable, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encode(value).write(to: url, options: .atomic)
+    static func writeJSON(_ value: some Encodable, to url: URL, createDirectory: Bool = false) throws {
+        let parent = url.deletingLastPathComponent()
+        if createDirectory {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        let data = try encode(value)
+        let tempURL = parent.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = tempURL.withUnsafeFileSystemRepresentation { ptr in
+            ptr.map { open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) } ?? -1
+        }
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var closed = false, succeeded = false
+        defer {
+            if !closed { _ = close(fd) }
+            if !succeeded { _ = tempURL.withUnsafeFileSystemRepresentation { ptr in ptr.map { unlink($0) } } }
+        }
+        try writeAll(data, to: fd)
+        guard fchmod(fd, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        closed = true
+        guard close(fd) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let renamed = tempURL.withUnsafeFileSystemRepresentation { src in
+            url.withUnsafeFileSystemRepresentation { dst in
+                guard let src, let dst else { return Int32(-1) }
+                return rename(src, dst)
+            }
+        }
+        guard renamed == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        succeeded = true
     }
-    static func read(at url: URL, maxBytes: Int) throws -> Data {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { throw ReadError.unreadable }
-        defer { try? handle.close() }
-        var status = stat(), data = Data()
-        guard fstat(handle.fileDescriptor, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG else { throw ReadError.unreadable }
+    private static func writeAll(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                guard n > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
+                written += n
+            }
+        }
+    }
+    static func readJSON(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = url.withUnsafeFileSystemRepresentation { ptr in
+            ptr.map { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) } ?? -1
+        }
+        guard fd >= 0 else { throw ReadError.unreadable }
+        defer { _ = close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG else { throw ReadError.unreadable }
+        var data = Data()
+        if status.st_size > 0 { data.reserveCapacity(Int(min(status.st_size, Int64(maxBytes + 1)))) }
+        var chunk = [UInt8](repeating: 0, count: min(max(maxBytes + 1, 1), 65_536))
+        var eagainRetries = 0
         while data.count <= maxBytes {
-            let chunk: Data?
-            do { chunk = try handle.read(upToCount: maxBytes + 1 - data.count) } catch { throw ReadError.unreadable }
-            guard let chunk, !chunk.isEmpty else { return data }
-            data.append(chunk)
+            let count = min(chunk.count, maxBytes + 1 - data.count)
+            let n = chunk.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return -1 }
+                return read(fd, base, count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN, eagainRetries < 16 {
+                    eagainRetries += 1
+                    continue
+                }
+                throw ReadError.unreadable
+            }
+            if n == 0 { return data }
+            eagainRetries = 0
+            data.append(contentsOf: chunk[0..<n])
         }
         throw ReadError.tooLarge(actual: data.count, limit: maxBytes)
     }

@@ -1205,4 +1205,127 @@ final class AppCoordinatorTests: XCTestCase {
             await assertAsyncNil(await coordinator.seededSince, "failed seedHistory() must leave seededSince nil")
         }
     }
+
+    func testOTLPFloodEnforcesMinimumAutoFlushIntervalAndDropsOverflowSeriesBeforeSQLite() async throws {
+        let base = UITestSupport.referenceDate, otlp = try customDescriptor("custom.flood.rate", resource: "flood-worker")
+
+        // 1. Runaway OTLP stream hitting writeFlushSampleThreshold every second never flushes faster than the 30 s minimum interval.
+        try await withStartedCoordinator(maintenanceInterval: 600, writeFlushInterval: 120, writeFlushSampleThreshold: 10) { coordinator in
+            func makeTenSamples(at second: TimeInterval) throws -> [(MetricDescriptor, MetricAttributes, Date, Double, TimeInterval?)] {
+                (0..<10).map { offset in (otlp, [:], base.addingTimeInterval(second + Double(offset) * 0.01), Double(offset), 1) }
+            }
+            try await ingest(coordinator, try makeTenSamples(at: 0), now: base)
+            await assertAsyncEqual(await coordinator.storeFlushCalls, 1, "initial threshold hit flushes once")
+
+            for second in 1..<30 {
+                try await ingest(coordinator, try makeTenSamples(at: Double(second)), now: base.addingTimeInterval(Double(second)))
+            }
+            await assertAsyncEqual(await coordinator.storeFlushCalls, 1, "automatic flushes must not repeat within 30 s minimum interval")
+            await assertAsyncEqual(await coordinator.pendingWriteSampleCount, 290)
+
+            // Once 30 s have elapsed, the next batch flushes automatically.
+            try await ingest(coordinator, otlp, 99, at: base.addingTimeInterval(30), now: base.addingTimeInterval(30))
+            await assertAsyncEqual(await coordinator.storeFlushCalls, 2)
+            await assertAsyncEqual(await coordinator.pendingWriteSampleCount, 0)
+
+            // Explicit flush() still commits immediately even inside the 30 s cooldown.
+            try await ingest(coordinator, otlp, 100, at: base.addingTimeInterval(31), now: base.addingTimeInterval(31))
+            await assertAsyncEqual(await coordinator.storeFlushCalls, 2)
+            await assertAsyncEqual(await coordinator.flush(), true)
+            await assertAsyncEqual(await coordinator.storeFlushCalls, 3)
+        }
+
+        // 2. High-cardinality OTLP spam beyond maximumExternalSeries is dropped before reaching WriteFlushCoordinator or SQLite.
+        directory = try U.tempDirectory(prefix: "stat3-coordinator-cardinality", in: self)
+        let cap = 4
+        let bounded = makeCoordinator(maxExternal: cap, writeFlushInterval: 120, writeFlushSampleThreshold: 100)
+        await bounded.start()
+        try await withStopped(bounded) {
+            let localCPU = try builtin(), localKey = SeriesKey(metric: localCPU.identity)
+            let externalItems = try (0..<10).map { idx -> (MetricDescriptor, MetricAttributes, Date, Double, TimeInterval?) in
+                (try customDescriptor("custom.spam.\(idx)", resource: ResourceID(rawValue: "spam-\(idx)")), [:], base, Double(idx), 1)
+            }
+            try await ingest(bounded, [(localCPU, [:], base, 0.5, 1)] + externalItems, now: base)
+            let admittedExternal = await Set(bounded.currentSnapshot().series.map(\.key).filter { $0.metric.source != "local" })
+            XCTAssertEqual(admittedExternal.count, cap)
+            await assertAsyncEqual(await bounded.pendingWriteSampleCount, 1 + cap, "overflow external series must be dropped before buffering for SQLite")
+
+            await bounded.flush()
+            try withHistoryStore { store in
+                let storedKeys = Set(try store.activeSeries(since: .distantPast).map(\.key))
+                XCTAssertEqual(storedKeys, admittedExternal.union([localKey]))
+                for (descriptor, _, _, _, _) in externalItems where !admittedExternal.contains(SeriesKey(metric: descriptor.identity)) {
+                    XCTAssertNil(try store.latest(for: SeriesKey(metric: descriptor.identity)))
+                    XCTAssertNil(try store.descriptor(for: descriptor.identity))
+                }
+            }
+        }
+
+        // 3. Multi-batch advancing-timestamp cardinality spam cannot evict live external series or leak overflow into SQLite.
+        directory = try U.tempDirectory(prefix: "stat3-coordinator-multibatch-cardinality", in: self)
+        let multiBatch = makeCoordinator(maxExternal: cap, extStaleness: 60, writeFlushInterval: 120, writeFlushSampleThreshold: 100)
+        await multiBatch.start()
+        try await withStopped(multiBatch) {
+            var allDescriptors: [MetricDescriptor] = []
+            for idx in 0..<20 {
+                let tick = base.addingTimeInterval(Double(idx))
+                let desc = try customDescriptor("custom.stream.\(idx)", resource: ResourceID(rawValue: "stream-\(idx)"))
+                allDescriptors.append(desc)
+                try await ingest(multiBatch, desc, Double(idx), at: tick, now: tick)
+            }
+            let expectedAdmitted = Set(allDescriptors.prefix(cap).map { SeriesKey(metric: $0.identity) })
+            await assertAsyncEqual(await Set(multiBatch.currentSnapshot().series.map(\.key)), expectedAdmitted)
+            await assertAsyncEqual(await multiBatch.pendingWriteSampleCount, cap, "advancing-timestamp overflow batches must not enter pending write buffer")
+
+            // Updates to an already-admitted external series still persist normally.
+            try await ingest(multiBatch, allDescriptors[0], 42.5, at: base.addingTimeInterval(25), now: base.addingTimeInterval(25))
+            await multiBatch.flush()
+            try withHistoryStore { store in
+                let storedKeys = Set(try store.activeSeries(since: .distantPast).map(\.key))
+                XCTAssertEqual(storedKeys, expectedAdmitted)
+                XCTAssertEqual(try store.latest(for: SeriesKey(metric: allDescriptors[0].identity))?.point.value, 42.5)
+                for overflow in allDescriptors.dropFirst(cap) {
+                    XCTAssertNil(try store.latest(for: SeriesKey(metric: overflow.identity)))
+                    XCTAssertNil(try store.descriptor(for: overflow.identity))
+                }
+            }
+
+            // Once stale (> 60 s), brand-new external series are admitted again after pruning stale entries.
+            let freshAfterStale = try customDescriptor("custom.stream.recovered", resource: "stream-recovered")
+            let later = base.addingTimeInterval(100)
+            try await ingest(multiBatch, freshAfterStale, 77.0, at: later, now: later)
+            await multiBatch.flush()
+            XCTAssertEqual(try storeLatest(freshAfterStale.identity), 77.0)
+        }
+
+        // 4. OTLP flood exceeding maximumPendingWriteSamples during 30 s cooldown drops oldest external samples first and preserves buffered local samples.
+        directory = try U.tempDirectory(prefix: "stat3-coordinator-trim-local-priority", in: self)
+        let trimCoord = makeCoordinator(writeFlushInterval: 120, writeFlushSampleThreshold: 5, maximumPendingWriteSamples: 12)
+        await trimCoord.start()
+        try await withStopped(trimCoord) {
+            let localCPU = try builtin(), localKey = SeriesKey(metric: localCPU.identity)
+            // Trigger initial flush at t = 0 to enter 30 s cooldown.
+            let initial = (0..<5).map { idx in (otlp, MetricAttributes.empty, base.addingTimeInterval(Double(idx) * 0.01), Double(idx), 1.0 as TimeInterval?) }
+            try await ingest(trimCoord, initial, now: base)
+            await assertAsyncEqual(await trimCoord.storeFlushCalls, 1)
+
+            // Buffer 4 local CPU readings at t = 1..4, then flood 30 OTLP samples at t = 5..10 (> cap 12) during cooldown.
+            for step in 1...4 {
+                let ts = base.addingTimeInterval(Double(step))
+                try await ingest(trimCoord, localCPU, Double(step) * 0.125, at: ts, now: ts)
+            }
+            for step in 0..<30 {
+                let ts = base.addingTimeInterval(5 + Double(step) * 0.1)
+                try await ingest(trimCoord, otlp, Double(100 + step), at: ts, now: ts)
+            }
+            await assertAsyncEqual(await trimCoord.storeFlushCalls, 1, "flood within 30 s must stay in cooldown")
+            await assertAsyncEqual(await trimCoord.pendingWriteSampleCount, 12)
+
+            await trimCoord.flush()
+            let localPoints = try withHistoryStore { try $0.series(for: localKey, from: .distantPast, to: .distantFuture) }
+            XCTAssertEqual(localPoints.map(\.value), [0.125, 0.25, 0.375, 0.5], "buffered local samples must survive OTLP pending-buffer overflow trimming")
+            let otlpPoints = try withHistoryStore { try $0.series(for: SeriesKey(metric: otlp.identity), from: base.addingTimeInterval(5), to: .distantFuture) }
+            XCTAssertEqual(otlpPoints.map(\.value), (22..<30).map { Double(100 + $0) }, "newest external samples should fill remaining buffer capacity")
+        }
+    }
 }

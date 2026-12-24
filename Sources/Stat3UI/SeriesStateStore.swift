@@ -94,24 +94,33 @@ struct SeriesStateStore {
     /// Returns the rate-converted `SourceBatch` ready for persistence.
     mutating func ingest(_ input: SourceBatch, isPaused: Bool, now: Date) -> SourceBatch {
         let batch = counterRates.rates(for: input, knownDescriptors: descriptors, now: now)
+        let batchDescriptors = Dictionary(batch.descriptors.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
+        var rejectedExternal: Set<SeriesKey> = []
+        var prunedStale = false
 
-        for descriptor in batch.descriptors {
+        func registerDescriptor(_ descriptor: MetricDescriptor) {
             if descriptors[descriptor.identity] != descriptor || displays[descriptor.identity] == nil {
                 descriptors[descriptor.identity] = descriptor
                 displays[descriptor.identity] = resolvedDisplay(for: descriptor)
             }
             touchExternal(descriptor.identity, at: now)
         }
-        for (identity, reason) in batch.unavailable {
-            unavailable[identity] = reason
-            touchExternal(identity, at: now)
+
+        for descriptor in batch.descriptors where !Self.isExternal(descriptor.identity.source) {
+            registerDescriptor(descriptor)
         }
-        for (key, interval) in batch.expectedIntervals {
-            expectedIntervals[key] = interval
-            touchExternal(key.metric, series: key, at: now)
+        for (identity, reason) in batch.unavailable {
+            guard admitExternalIdentity(identity, at: now, prunedStale: &prunedStale) else { continue }
+            unavailable[identity] = reason
         }
         for sample in batch.samples {
-            guard case .scalar(let value) = sample.value, let descriptor = descriptors[sample.series.metric] else { continue }
+            guard case .scalar(let value) = sample.value,
+                  let descriptor = batchDescriptors[sample.series.metric] ?? descriptors[sample.series.metric] else { continue }
+            guard admitExternalSeries(sample.series, at: now, prunedStale: &prunedStale) else {
+                rejectedExternal.insert(sample.series)
+                continue
+            }
+            registerDescriptor(descriptor)
             let point = ChartPoint(timestamp: sample.timestamp, value: value)
             if let index = series.index(forKey: sample.series) {
                 if series.values[index].descriptor != descriptor { series.values[index].descriptor = descriptor }
@@ -127,13 +136,53 @@ struct SeriesStateStore {
                 insertSeriesState(SeriesState(ring: ReadingRing(capacity: maximumPoints, points: [point]), descriptor: descriptor), for: sample.series)
             }
             unavailable[sample.series.metric] = nil
-            touchExternal(sample.series.metric, series: sample.series, at: now)
             if Self.isLocalEphemeral(sample.series) { localEphemeralLastSeen[sample.series] = now }
         }
+        for (key, interval) in batch.expectedIntervals {
+            guard admitExternalSeries(key, at: now, prunedStale: &prunedStale) else {
+                rejectedExternal.insert(key)
+                continue
+            }
+            expectedIntervals[key] = interval
+            touchExternal(key.metric, at: now)
+        }
+        let rejectedMetrics = Set(rejectedExternal.map(\.metric))
+        let liveSeriesMetrics = rejectedMetrics.isEmpty ? Set<MetricIdentity>() : Set(series.keys.map(\.metric))
+        var activeCounterIdentities: Set<MetricIdentity>?
+        for descriptor in batch.descriptors where Self.isExternal(descriptor.identity.source) && descriptors[descriptor.identity] != descriptor {
+            let id = descriptor.identity
+            guard !rejectedMetrics.contains(id) || liveSeriesMetrics.contains(id) else { continue }
+            let counterIdentities = activeCounterIdentities ?? {
+                let computed = counterRates.activeIdentities
+                activeCounterIdentities = computed
+                return computed
+            }()
+            if counterIdentities.contains(id) || admitExternalIdentity(id, at: now, prunedStale: &prunedStale) {
+                registerDescriptor(descriptor)
+            }
+        }
 
-        pruneExternalStateIfNeeded(now: now)
+        let evictedExternal = pruneExternalStateIfNeeded(now: now)
         pruneLocalEphemeralIfNeeded(isPaused: isPaused, now: now)
-        return batch
+        return filterForPersistence(batch, excludedExternal: rejectedExternal.union(evictedExternal))
+    }
+
+    /// Drops external samples and metadata refused or evicted beyond `maximumExternalSeries`
+    /// so high-cardinality OTLP spam never reaches `WriteFlushCoordinator` or SQLite.
+    private func filterForPersistence(_ batch: SourceBatch, excludedExternal: Set<SeriesKey>) -> SourceBatch {
+        guard !excludedExternal.isEmpty else { return batch }
+        let admittedSamples = batch.samples.filter { !excludedExternal.contains($0.series) }
+        let admittedIntervals = batch.expectedIntervals.filter { !excludedExternal.contains($0.key) }
+        guard admittedSamples.count != batch.samples.count || admittedIntervals.count != batch.expectedIntervals.count else { return batch }
+        let usedMetrics = Set(admittedSamples.map(\.series.metric))
+        let admittedDescriptors = batch.descriptors.filter { !Self.isExternal($0.identity.source) || usedMetrics.contains($0.identity) }
+        return SourceBatch(
+            descriptors: admittedDescriptors,
+            samples: admittedSamples,
+            expectedIntervals: admittedIntervals,
+            unavailable: batch.unavailable,
+            details: batch.details
+        )
     }
 
     mutating func buildSnapshotSeries(at now: Date) -> (series: [ChartSeries], cadences: [SeriesKey: Cadence]) {
@@ -285,14 +334,18 @@ struct SeriesStateStore {
         counterRates.remove(keys: evicted)
     }
 
-    private mutating func pruneExternalStateIfNeeded(now: Date) {
-        guard !externalSeriesLastSeen.isEmpty || !externalIdentityLastSeen.isEmpty || counterRates.externalCount > 0 else { return }
+    @discardableResult
+    private mutating func pruneExternalStateIfNeeded(now: Date) -> Set<SeriesKey> {
+        guard !externalSeriesLastSeen.isEmpty || !externalIdentityLastSeen.isEmpty || counterRates.externalCount > 0 else { return [] }
         if now < lastExternalPrune {
             Self.clampFutureDates(&externalSeriesLastSeen, to: now)
             Self.clampFutureDates(&externalIdentityLastSeen, to: now)
         }
         let overCap = externalSeriesLastSeen.count > maximumExternalSeries || externalIdentityLastSeen.count > maximumExternalSeries || counterRates.externalCount > maximumExternalSeries
-        if overCap || now < lastExternalPrune || now.timeIntervalSince(lastExternalPrune) >= min(60, externalSeriesStaleness) { pruneExternalState(now: now) }
+        if overCap || now < lastExternalPrune || now.timeIntervalSince(lastExternalPrune) >= min(60, externalSeriesStaleness) {
+            return pruneExternalState(now: now)
+        }
+        return []
     }
 
     private func evictionKeys<Key: Hashable>(in table: [Key: Date], now: Date, protected: Set<Key> = [], order: (Key, Key) -> Bool) -> [Key] {
@@ -305,18 +358,79 @@ struct SeriesStateStore {
             .prefix(liveCount - maximumExternalSeries).map(\.key)
     }
 
-    private mutating func pruneExternalState(now: Date) {
+    private mutating func admitExternalSeries(_ key: SeriesKey, at now: Date, prunedStale: inout Bool) -> Bool {
+        guard Self.isExternal(key.metric.source) else { return true }
+        if externalSeriesLastSeen[key] != nil {
+            externalSeriesLastSeen[key] = now
+            return true
+        }
+        if externalSeriesLastSeen.count >= maximumExternalSeries {
+            if !prunedStale {
+                pruneStaleExternalSeries(now: now)
+                prunedStale = true
+            }
+            guard externalSeriesLastSeen.count < maximumExternalSeries else { return false }
+        }
+        externalSeriesLastSeen[key] = now
+        return true
+    }
+
+    private mutating func admitExternalIdentity(_ identity: MetricIdentity, at now: Date, prunedStale: inout Bool) -> Bool {
+        guard Self.isExternal(identity.source) else { return true }
+        if externalIdentityLastSeen[identity] != nil {
+            externalIdentityLastSeen[identity] = now
+            return true
+        }
+        if externalIdentityLastSeen.count >= maximumExternalSeries {
+            if !prunedStale {
+                pruneStaleExternalSeries(now: now)
+                prunedStale = true
+            }
+            guard externalIdentityLastSeen.count < maximumExternalSeries else { return false }
+        }
+        externalIdentityLastSeen[identity] = now
+        return true
+    }
+
+    private mutating func pruneStaleExternalSeries(now: Date) {
+        if now < lastExternalPrune {
+            Self.clampFutureDates(&externalSeriesLastSeen, to: now)
+            Self.clampFutureDates(&externalIdentityLastSeen, to: now)
+        }
+        let staleSeries = Set(externalSeriesLastSeen.compactMap { now.timeIntervalSince($0.value) > externalSeriesStaleness ? $0.key : nil })
+        if !staleSeries.isEmpty {
+            evictSeries(staleSeries, at: now)
+            for key in staleSeries { externalSeriesLastSeen[key] = nil }
+            counterRates.pruneExternal(now: now, maxAge: externalSeriesStaleness, maxCount: maximumExternalSeries, removedSeries: staleSeries)
+        }
+        let liveIdentities = liveExternalIdentities()
+        let staleIdentities = externalIdentityLastSeen.compactMap { !liveIdentities.contains($0.key) && now.timeIntervalSince($0.value) > externalSeriesStaleness ? $0.key : nil }
+        for identity in staleIdentities {
+            (descriptors[identity], unavailable[identity], externalIdentityLastSeen[identity]) = (nil, nil, nil)
+        }
+        if !staleSeries.isEmpty || !staleIdentities.isEmpty {
+            let referencedIdentities = Set(descriptors.keys).union(series.keys.map(\.metric))
+            displays = displays.filter { !Self.isExternal($0.key.source) || referencedIdentities.contains($0.key) }
+        }
+    }
+
+    private func liveExternalIdentities() -> Set<MetricIdentity> {
+        var result: Set<MetricIdentity> = []
+        for key in series.keys where Self.isExternal(key.metric.source) { result.insert(key.metric) }
+        for key in expectedIntervals.keys where Self.isExternal(key.metric.source) { result.insert(key.metric) }
+        for identity in counterRates.activeIdentities where Self.isExternal(identity.source) { result.insert(identity) }
+        return result
+    }
+
+    @discardableResult
+    private mutating func pruneExternalState(now: Date) -> Set<SeriesKey> {
         lastExternalPrune = now
         let evictedSeries = Set(evictionKeys(in: externalSeriesLastSeen, now: now, order: SeriesKey.canonicalOrder))
         evictSeries(evictedSeries, at: now)
         for key in evictedSeries { externalSeriesLastSeen[key] = nil }
         counterRates.pruneExternal(now: now, maxAge: externalSeriesStaleness, maxCount: maximumExternalSeries, removedSeries: evictedSeries)
 
-        var liveExternalIdentities: Set<MetricIdentity> = []
-        for key in series.keys where Self.isExternal(key.metric.source) { liveExternalIdentities.insert(key.metric) }
-        for key in expectedIntervals.keys where Self.isExternal(key.metric.source) { liveExternalIdentities.insert(key.metric) }
-        for identity in counterRates.activeIdentities where Self.isExternal(identity.source) { liveExternalIdentities.insert(identity) }
-        let evictedIdentities = evictionKeys(in: externalIdentityLastSeen, now: now, protected: liveExternalIdentities) {
+        let evictedIdentities = evictionKeys(in: externalIdentityLastSeen, now: now, protected: liveExternalIdentities()) {
             ($0.source.rawValue, $0.resource.rawValue, $0.name.rawValue) < ($1.source.rawValue, $1.resource.rawValue, $1.name.rawValue)
         }
         for identity in evictedIdentities {
@@ -324,5 +438,6 @@ struct SeriesStateStore {
         }
         let referencedIdentities = Set(descriptors.keys).union(series.keys.map(\.metric))
         displays = displays.filter { !Self.isExternal($0.key.source) || referencedIdentities.contains($0.key) }
+        return evictedSeries
     }
 }

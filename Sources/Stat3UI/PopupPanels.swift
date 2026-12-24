@@ -328,7 +328,7 @@ final class PopupPanels {
 
     // MARK: - Process cache, prewarm & refresh
     private var liveProcessProvider: (() async -> [ProcessSample]?)? {
-        guard let owner, !owner.isPaused, owner.safeModeReason == nil else { return nil }
+        guard let owner, !owner.isPaused, !owner.isSuspendedForPower, owner.safeModeReason == nil else { return nil }
         return owner.dataSource.processes
     }
     func freshProcesses() -> [ProcessSample]? {
@@ -386,7 +386,7 @@ final class PopupPanels {
         loadProcesses(into: view, warmUpRetries: Self.maxWarmUpRetries)
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                if let self, self.owner?.isPaused != true, let view = self.secondaryView, self.secondaryWindow.isVisible { self.loadProcesses(into: view, warmUpRetries: 0) }
+                if let self, self.owner?.isPaused != true, self.owner?.isSuspendedForPower != true, let view = self.secondaryView, self.secondaryWindow.isVisible { self.loadProcesses(into: view, warmUpRetries: 0) }
             }
         }
         timer.tolerance = 0.2

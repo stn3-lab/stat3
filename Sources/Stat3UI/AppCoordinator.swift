@@ -91,7 +91,7 @@ public actor AppCoordinator {
         guard lifecycle == .idle else { return }
         lifecycle = .starting
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try ConfigurationStore.ensurePrivateDirectory(directory)
             store = try MetricStore(url: directory.appendingPathComponent("history.sqlite"))
             storeError = nil
         } catch { storeError = String(describing: error) }
@@ -152,7 +152,7 @@ public actor AppCoordinator {
         isPaused = paused
         if wasPaused, !paused { seriesStore.touchLocalEphemeralOnResume(now: now) }
         await source.setPaused(paused)
-        if paused, let store { _ = writeCoordinator.flush(into: store, storeError: &storeError) }
+        if paused, let store { _ = writeCoordinator.flush(into: store, at: now, storeError: &storeError) }
     }
 
     public func setFrequencyMonitored(_ monitored: Bool) async { await source.setMonitoringFrequency(monitored) }
