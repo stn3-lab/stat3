@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-harness:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            .harness/.build
+          key: ${{ runner.os }}-spm-${{ hashFiles('Package.swift', '.harness/Package.swift', 'Sources/**', 'Tests/**', '.harness/Sources/**', '.harness/Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Run package tests
+        run: swift test
+
+      - name: Run harness tests
+        run: swift test --package-path .harness
+
+      - name: Build harness and run all checks
+        run: |
+          swift build --package-path .harness
+          .harness/.build/debug/stat3-harness check --all
+
+      - name: Check packaging script syntax
+        run: bash -n scripts/build-app.sh scripts/package-dmg.sh
+
+      - name: Build arm64 release app bundle
+        run: bash scripts/build-app.sh release

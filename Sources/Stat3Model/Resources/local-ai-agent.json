@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 2,
+  "source": "otlp",
+  "title": "Local AI",
+  "titleKey": "stat3.preset.local_ai.name",
+  "notes": "Stat3 lightweight gauge schema: the single-file OTLP receiver handles gauges and sums, not histograms, so all three preset metrics are gauges. The copied smoke command emits ai.requests.active, one of these exact metrics; docs/RELEASE.md maps the payload 1-to-1.",
+  "metrics": [
+    {
+      "name": "ai.tokens.per.second",
+      "title": "Token throughput",
+      "unit": "1/s",
+      "shape": "scalar",
+      "instrument": "gauge",
+      "semantics": "rate",
+      "format": {
+        "kind": "number",
+        "fractionDigits": 1
+      },
+      "titleKey": "stat3.preset.local_ai.tokens"
+    },
+    {
+      "name": "ai.requests.active",
+      "title": "Active requests",
+      "unit": "1",
+      "shape": "scalar",
+      "instrument": "gauge",
+      "semantics": "count",
+      "format": {
+        "kind": "number",
+        "fractionDigits": 0
+      },
+      "titleKey": "stat3.preset.local_ai.requests"
+    },
+    {
+      "name": "ai.request.duration",
+      "title": "Request duration",
+      "unit": "s",
+      "shape": "scalar",
+      "instrument": "gauge",
+      "semantics": "duration",
+      "format": {
+        "kind": "duration",
+        "fractionDigits": 2
+      },
+      "titleKey": "stat3.preset.local_ai.duration"
+    }
+  ],
+  "cards": [
+    {
+      "id": "local-ai.tokens",
+      "title": "Token throughput",
+      "titleKey": "stat3.preset.local_ai.tokens",
+      "surface": "popup",
+      "layout": {
+        "chart": "sparkline",
+        "metrics": [
+          {
+            "name": "ai.tokens.per.second"
+          }
+        ]
+      }
+    },
+    {
+      "id": "local-ai.requests",
+      "title": "Active requests",
+      "titleKey": "stat3.preset.local_ai.requests",
+      "surface": "popup",
+      "layout": {
+        "chart": "value",
+        "metrics": [
+          {
+            "name": "ai.requests.active"
+          }
+        ]
+      }
+    },
+    {
+      "id": "local-ai.duration",
+      "title": "Request duration",
+      "titleKey": "stat3.preset.local_ai.duration",
+      "surface": "popup",
+      "layout": {
+        "chart": "line",
+        "metrics": [
+          {
+            "name": "ai.request.duration"
+          }
+        ]
+      }
+    }
+  ]
+}

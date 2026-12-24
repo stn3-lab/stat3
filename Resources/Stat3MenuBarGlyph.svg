@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none">
+<!-- C2 crown: three 2pt arcs on a 6.4pt centreline, 74 degrees of visible ink each,
+     24 degree gaps, 90 degree opening at the foot. -->
+<path d="M 15.012 6.806 A 6.4 6.4 0 0 1 14.174 12.766" stroke="#000000" stroke-width="2" stroke-linecap="round" fill="none"/>
+<path d="M 5.995 3.349 A 6.4 6.4 0 0 1 12.008 3.351" stroke="#000000" stroke-width="2" stroke-linecap="round" fill="none"/>
+<path d="M 3.826 12.766 A 6.4 6.4 0 0 1 2.988 6.806" stroke="#000000" stroke-width="2" stroke-linecap="round" fill="none"/>
+<!-- C2 telemetry pulse: the icon's white wave, 1.5pt round stroke, clear of the crown. -->
+<path d="M 5 9.078 L 6.6 9.078 L 7.578 6.100 L 9.089 10.900 L 10.244 7.523 L 11.178 9.078 L 13 9.078" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

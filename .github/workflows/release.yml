@@ -1,0 +1,200 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0 or 0.1.0-beta.1)'
+        required: true
+        default: '0.1.0'
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            release_version="${INPUT_VERSION#v}"
+            tag="v${release_version}"
+            prerelease="${INPUT_PRERELEASE}"
+          else
+            tag="${GITHUB_REF_NAME}"
+            release_version="${tag#v}"
+            prerelease="false"
+          fi
+
+          if [[ ! "$release_version" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$ ]]; then
+            echo "VERSION must be a semver string such as 0.1.0 or 0.1.0-beta.1 (got: $release_version)" >&2
+            exit 1
+          fi
+
+          bundle_version="${BASH_REMATCH[1]}"
+          if [[ -n "${BASH_REMATCH[4]}" ]]; then
+            prerelease="true"
+          fi
+
+          {
+            echo "VERSION=${bundle_version}"
+            echo "RELEASE_VERSION=${release_version}"
+            echo "BUILD_NUMBER=${GITHUB_RUN_NUMBER}"
+            echo "RELEASE_TAG=${tag}"
+            echo "PRERELEASE=${prerelease}"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            .harness/.build
+          key: ${{ runner.os }}-release-spm-${{ hashFiles('Package.swift', '.harness/Package.swift', 'Sources/**', 'Tests/**', '.harness/Sources/**', '.harness/Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-release-spm-
+            ${{ runner.os }}-spm-
+
+      - name: Run package tests
+        run: swift test
+
+      - name: Run harness tests
+        run: swift test --package-path .harness
+
+      - name: Build harness and run all checks
+        run: |
+          swift build --package-path .harness
+          .harness/.build/debug/stat3-harness check --all
+
+      - name: Check packaging script syntax
+        run: bash -n scripts/build-app.sh scripts/package-dmg.sh
+
+      - name: Configure optional Developer ID signing and notarization
+        env:
+          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          DEVELOPER_ID_SIGN_IDENTITY: ${{ secrets.SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$DEVELOPER_ID_CERT_P12" && -n "$DEVELOPER_ID_CERT_PASSWORD" && -n "$DEVELOPER_ID_SIGN_IDENTITY" ]]; then
+            keychain_path="$RUNNER_TEMP/stat3-signing.keychain-db"
+            cert_path="$RUNNER_TEMP/developer-id.p12"
+            keychain_pass="$(openssl rand -hex 24)"
+
+            printf '%s' "$DEVELOPER_ID_CERT_P12" | base64 --decode > "$cert_path"
+
+            security create-keychain -p "$keychain_pass" "$keychain_path"
+            security set-keychain-settings -lut 21600 "$keychain_path"
+            security unlock-keychain -p "$keychain_pass" "$keychain_path"
+            security import "$cert_path" \
+              -P "$DEVELOPER_ID_CERT_PASSWORD" \
+              -A -t cert -f pkcs12 \
+              -k "$keychain_path"
+            rm -f "$cert_path"
+
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain_path"
+            existing_keychains=()
+            while IFS= read -r kc; do
+              kc="${kc#"${kc%%[![:space:]]*}"}"
+              kc="${kc%\"}"
+              kc="${kc#\"}"
+              [[ -n "$kc" ]] && existing_keychains+=("$kc")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
+            security default-keychain -d user -s "$keychain_path"
+
+            {
+              echo "SIGN_IDENTITY=${DEVELOPER_ID_SIGN_IDENTITY}"
+              echo "SIGNING_KEYCHAIN_PATH=${keychain_path}"
+            } >> "$GITHUB_ENV"
+
+            if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+              xcrun notarytool store-credentials "stat3-notary" \
+                --keychain "$keychain_path" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD"
+              echo "NOTARY_PROFILE=stat3-notary" >> "$GITHUB_ENV"
+              echo "Configured Developer ID signing and notarization."
+            else
+              echo "NOTARY_PROFILE=" >> "$GITHUB_ENV"
+              echo "Configured Developer ID signing without notarization (notary secrets not set)."
+            fi
+          else
+            {
+              echo "SIGN_IDENTITY=-"
+              echo "NOTARY_PROFILE="
+            } >> "$GITHUB_ENV"
+            echo "Developer ID secrets not configured; falling back to ad-hoc signing."
+          fi
+
+      - name: Package Stat3.app and DMG
+        env:
+          CONFIGURATION: release
+        run: |
+          set -euo pipefail
+          bash scripts/package-dmg.sh
+          app_zip="build/Stat3-${RELEASE_VERSION}-arm64.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/Stat3.app "$app_zip"
+          (
+            cd build
+            shasum -a 256 "Stat3-${RELEASE_VERSION}.dmg" "Stat3-${RELEASE_VERSION}-arm64.app.zip" > SHA256SUMS.txt
+          )
+          cat build/SHA256SUMS.txt
+
+      - name: Clean up temporary signing keychain
+        if: always() && env.SIGNING_KEYCHAIN_PATH != ''
+        run: |
+          security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          dmg="build/Stat3-${RELEASE_VERSION}.dmg"
+          app_zip="build/Stat3-${RELEASE_VERSION}-arm64.app.zip"
+          sums="build/SHA256SUMS.txt"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$dmg" "$app_zip" "$sums" --clobber
+          else
+            args=(
+              release create "$RELEASE_TAG"
+              "$dmg" "$app_zip" "$sums"
+              --title "Stat3 ${RELEASE_TAG}"
+              --generate-notes
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              args+=(--target "$GITHUB_SHA")
+            fi
+            gh "${args[@]}"
+          fi

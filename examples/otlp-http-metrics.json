@@ -1,0 +1,64 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "local-worker"
+            }
+          }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {
+            "name": "local.worker.metrics"
+          },
+          "metrics": [
+            {
+              "name": "worker.queue.depth",
+              "unit": "1",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1767225600000000000",
+                    "asInt": "4"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "worker.jobs.rate",
+              "unit": "1/s",
+              "sum": {
+                "aggregationTemporality": "AGGREGATION_TEMPORALITY_DELTA",
+                "isMonotonic": true,
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1767225595000000000",
+                    "timeUnixNano": "1767225600000000000",
+                    "asDouble": 12.5
+                  }
+                ]
+              }
+            },
+            {
+              "name": "worker.utilization",
+              "unit": "%",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1767225600000000000",
+                    "asDouble": 62.0
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

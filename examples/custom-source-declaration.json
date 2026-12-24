@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 2,
+  "source": "otlp",
+  "title": "Local Worker",
+  "metrics": [
+    {
+      "name": "worker.queue.depth",
+      "title": "Queue depth",
+      "unit": "1",
+      "shape": "scalar",
+      "instrument": "gauge",
+      "semantics": "count",
+      "format": {
+        "kind": "number",
+        "fractionDigits": 0
+      }
+    },
+    {
+      "name": "worker.jobs.rate",
+      "title": "Job throughput",
+      "unit": "1/s",
+      "shape": "scalar",
+      "instrument": "sum",
+      "temporality": "delta",
+      "isMonotonic": true,
+      "semantics": "rate",
+      "format": {
+        "kind": "number",
+        "fractionDigits": 1
+      }
+    },
+    {
+      "name": "worker.utilization",
+      "title": "Worker utilization",
+      "unit": "%",
+      "shape": "scalar",
+      "instrument": "gauge",
+      "semantics": "utilization",
+      "format": {
+        "kind": "percent",
+        "fractionDigits": 0
+      }
+    }
+  ],
+  "cards": [
+    {
+      "id": "local-worker.queue",
+      "title": "Queue depth",
+      "surface": "popup",
+      "layout": {
+        "chart": "value",
+        "metrics": [
+          {
+            "name": "worker.queue.depth"
+          }
+        ]
+      }
+    },
+    {
+      "id": "local-worker.throughput",
+      "title": "Job throughput",
+      "surface": "popup",
+      "layout": {
+        "chart": "sparkline",
+        "metrics": [
+          {
+            "name": "worker.jobs.rate"
+          }
+        ]
+      }
+    },
+    {
+      "id": "local-worker.menubar",
+      "title": "Worker",
+      "surface": "menuBar",
+      "layout": {
+        "chart": "value",
+        "metrics": [
+          {
+            "name": "worker.utilization"
+          }
+        ]
+      }
+    }
+  ]
+}
