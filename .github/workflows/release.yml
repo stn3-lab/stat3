@@ -169,6 +169,40 @@ jobs:
           dmg="build/Stat3-${RELEASE_VERSION}.dmg"
           app_zip="build/Stat3-${RELEASE_VERSION}-arm64.app.zip"
           sums="build/SHA256SUMS.txt"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+
+          if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+            cat > "$notes_file" <<'EOF'
+          ## Install
+
+          Signed with Developer ID and notarized by Apple.
+
+          1. Download `Stat3-*.dmg` (Apple Silicon, macOS 14+) and verify its checksum against `SHA256SUMS.txt`.
+          2. Open the DMG and drag **Stat3.app** into `/Applications`.
+          3. Launch **Stat3** from `/Applications`.
+          EOF
+          elif [[ "${SIGN_IDENTITY:-}" == "-" ]]; then
+            cat > "$notes_file" <<'EOF'
+          ## Install
+
+          1. Download `Stat3-*.dmg` (Apple Silicon, macOS 14+) and verify its checksum against `SHA256SUMS.txt` (`shasum -a 256 -c SHA256SUMS.txt`).
+          2. Open the DMG and drag **Stat3.app** into `/Applications`.
+          3. Because this build is ad-hoc signed without an Apple Developer ID certificate, run the following command once before launching (otherwise macOS Gatekeeper reports the app as damaged or unverified):
+
+          ```sh
+          xattr -dr com.apple.quarantine /Applications/Stat3.app
+          ```
+          EOF
+          else
+            cat > "$notes_file" <<'EOF'
+          ## Install
+
+          Signed with Developer ID (not notarized).
+
+          1. Download `Stat3-*.dmg` (Apple Silicon, macOS 14+) and verify its checksum against `SHA256SUMS.txt`.
+          2. Open the DMG and drag **Stat3.app** into `/Applications`.
+          EOF
+          fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$dmg" "$app_zip" "$sums" --clobber
@@ -177,6 +211,7 @@ jobs:
               release create "$RELEASE_TAG"
               "$dmg" "$app_zip" "$sums"
               --title "Stat3 ${RELEASE_TAG}"
+              --notes-file "$notes_file"
               --generate-notes
             )
             if [[ "$PRERELEASE" == "true" ]]; then

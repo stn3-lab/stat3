@@ -86,6 +86,8 @@ cat > "$staged_app/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Stat3</string>
     <key>CFBundleExecutable</key>
     <string>Stat3</string>
     <key>CFBundleIconFile</key>
@@ -109,12 +111,18 @@ cat > "$staged_app/Contents/Info.plist" <<PLIST
     <string>${version}</string>
     <key>CFBundleVersion</key>
     <string>${build_number}</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>LSMultipleInstancesProhibited</key>
+    <true/>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 stn3-lab. MIT License.</string>
 </dict>
 </plist>
 PLIST

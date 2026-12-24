@@ -70,6 +70,19 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design contract.
 
 ## Quick Start
 
+### Install
+
+Download the latest `Stat3-*.dmg` from [GitHub Releases](https://github.com/stn3-lab/stat3/releases),
+verify `SHA256SUMS.txt`, and drag **Stat3.app** into `/Applications`.
+
+For ad-hoc signed builds (without an Apple Developer ID certificate), clear the quarantine
+attribute once before launching so macOS Gatekeeper does not report the app as damaged or
+unverified:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Stat3.app
+```
+
 ### Build and run from source
 
 ```sh

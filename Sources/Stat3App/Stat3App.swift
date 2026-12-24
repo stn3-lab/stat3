@@ -24,6 +24,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let currentPID = ProcessInfo.processInfo.processIdentifier
+            if let existing = NSRunningApplication
+                .runningApplications(withBundleIdentifier: bundleID)
+                .first(where: { $0.processIdentifier != currentPID })
+            {
+                existing.activate()
+                NSApp.terminate(nil)
+                return
+            }
+        }
         let controller = AppController(loginItem: LaunchAtLoginService())
         self.controller = controller
         controller.start()
