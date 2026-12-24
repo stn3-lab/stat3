@@ -618,6 +618,7 @@ final class OTLPReceiverTests: XCTestCase {
                 case .request(let parsed):
                     XCTAssertEqual(index, raw.index(before: raw.endIndex), "request completed prematurely at byte \(index)")
                     XCTAssertEqual(continueCount, expectContinueCount)
+                    XCTAssertEqual(buffer.headerParseCount, 1, "incremental parser must parse headers exactly once")
                     return parsed
                 case .errorResponse(let err):
                     XCTFail("unexpected error response at byte \(index): \(String(decoding: err, as: UTF8.self))")
@@ -715,5 +716,89 @@ final class OTLPReceiverTests: XCTestCase {
             XCTAssertEqual(bound, port)
             assertListening(replacement, port: port)
         }
+    }
+
+    func testIncrementalParserPipeliningCursorReuseAndIncrementalBounds() throws {
+        let bodyA = Data(#"{"resourceMetrics":[{"scopeMetrics":[]}]}"#.utf8)
+        let bodyB = Data(#"{"resourceMetrics":[]}"#.utf8)
+        let req1 = T.httpRequest(port: 0, headers: Self.contentLength(bodyA), body: bodyA)
+        let req2 = T.httpRequest(port: 0, headers: ["Transfer-Encoding: chunked"], body: T.encodeChunked(bodyB, chunkSize: 7))
+        let req3 = T.httpRequest(port: 0, headers: Self.contentLength(Self.emptyJSON, close: true), body: Self.emptyJSON)
+
+        // 1. Pipelined keep-alive requests inside maxRetainedCapacity advance readOffset without reallocating data.
+        var buffer = ConnectionBuffer(data: req1 + req2 + req3)
+        let initialBase = buffer.data.withUnsafeBytes(\.baseAddress)
+        let expectedBodies = [bodyA, bodyB, Self.emptyJSON]
+        for (idx, expected) in expectedBodies.enumerated() {
+            guard case .request(let parsed) = OTLPHTTPParser.parse(&buffer, maxBodyBytes: 4_096) else {
+                return XCTFail("expected pipelined request \(idx)")
+            }
+            XCTAssertEqual(parsed.rawBody, expected)
+            XCTAssertEqual(parsed.wantsKeepAlive, idx < 2)
+            XCTAssertEqual(buffer.headerParseCount, idx + 1)
+            buffer.consume(parsed.consumedBytes)
+            if idx < 2 {
+                XCTAssertEqual(buffer.data.withUnsafeBytes(\.baseAddress), initialBase, "pipelined consume must advance cursor without reallocating")
+                XCTAssertGreaterThan(buffer.readOffset, 0)
+            } else {
+                XCTAssertTrue(buffer.isEmpty && buffer.readOffset == 0)
+            }
+        }
+
+        // 2. Incremental chunked body with chunk extensions, multi-line trailers, and 1-byte arrival parses headers once.
+        let chunkedExtBody = Data("4;ext=foo\r\n{\"a\"\r\n3 ;bar=baz\r\n:1}\r\n0\r\nX-One: 1\r\nX-Two: 2\r\n\r\n".utf8)
+        let chunkedExtReq = T.httpRequest(port: 0, headers: ["Transfer-Encoding: chunked"], body: chunkedExtBody)
+        var incBuf = ConnectionBuffer()
+        var parsedExt: OTLPHTTPRequest?
+        for byte in chunkedExtReq {
+            incBuf.data.append(byte)
+            switch OTLPHTTPParser.parse(&incBuf, maxBodyBytes: 64) {
+            case .incomplete: break
+            case .request(let req): parsedExt = req
+            default: XCTFail("unexpected parse result")
+            }
+        }
+        XCTAssertEqual(parsedExt?.rawBody, Data(#"{"a":1}"#.utf8))
+        XCTAssertEqual(incBuf.headerParseCount, 1)
+
+        // 3. Incremental oversized header (> maxHeaderBytes), chunked body (> maxBodyBytes), chunk line, and trailer rejection.
+        var oversizedHeader = ConnectionBuffer()
+        let chunkOfA = Data(repeating: 0x41, count: 4_096)
+        for step in 0..<5 {
+            oversizedHeader.data.append(step == 0 ? Data("POST /v1/metrics HTTP/1.1\r\nX-Pad: ".utf8) + chunkOfA : chunkOfA)
+            let result = OTLPHTTPParser.parse(&oversizedHeader, maxBodyBytes: 1_024)
+            if oversizedHeader.unreadCount <= OTLPHTTPParser.maxHeaderBytes {
+                guard case .incomplete = result else { return XCTFail("expected .incomplete at \(oversizedHeader.unreadCount) bytes") }
+            } else {
+                guard case .errorResponse(let err) = result else { return XCTFail("expected 431 errorResponse") }
+                T.assertHTTPResponse(String(decoding: err, as: UTF8.self), status: "431 Request Header Fields Too Large")
+                break
+            }
+        }
+
+        let chunkHeader = Data("POST /v1/metrics HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+        var oversizedChunked = ConnectionBuffer(data: chunkHeader + Data("8\r\n12345678\r\n".utf8))
+        guard case .incomplete = OTLPHTTPParser.parse(&oversizedChunked, maxBodyBytes: 10) else {
+            return XCTFail("first 8-byte chunk must be incomplete under 10-byte cap")
+        }
+        XCTAssertEqual(oversizedChunked.headerParseCount, 1)
+        oversizedChunked.data.append(Data("4\r\n1234\r\n0\r\n\r\n".utf8))
+        guard case .errorResponse(let tooLargeErr) = OTLPHTTPParser.parse(&oversizedChunked, maxBodyBytes: 10) else {
+            return XCTFail("cumulative 12-byte chunked body must fail with 413")
+        }
+        T.assertHTTPResponse(String(decoding: tooLargeErr, as: UTF8.self), status: "413 Payload Too Large")
+        XCTAssertEqual(oversizedChunked.headerParseCount, 1)
+
+        var badChunkCRLF = ConnectionBuffer(data: chunkHeader + Data("2\r\n{}XX".utf8))
+        guard case .errorResponse(let badCRLF) = OTLPHTTPParser.parse(&badChunkCRLF, maxBodyBytes: 64) else {
+            return XCTFail("missing chunk trailing CRLF must fail with 400")
+        }
+        T.assertHTTPResponse(String(decoding: badCRLF, as: UTF8.self), status: "400 Bad Request")
+
+        var oversizedTrailer = ConnectionBuffer(data: chunkHeader + Data("0\r\nX-T: ".utf8) + Data(repeating: 0x42, count: OTLPHTTPParser.maxHeaderBytes + 16))
+        guard case .errorResponse(let badTrailer) = OTLPHTTPParser.parse(&oversizedTrailer, maxBodyBytes: 64) else {
+            return XCTFail("oversized trailer must fail with 400")
+        }
+        T.assertHTTPResponse(String(decoding: badTrailer, as: UTF8.self), status: "400 Bad Request")
     }
 }

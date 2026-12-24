@@ -435,7 +435,7 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
                 return self.remove(ctx.connection, id: ctx.id)
             }
             self.armIdleTimer(ctx.idleTimer)
-            if processBuffered && !ctx.buffer.data.isEmpty { self.handleBufferedData(ctx, isComplete: isComplete, receiveError: nil) }
+            if processBuffered && !ctx.buffer.isEmpty { self.handleBufferedData(ctx, isComplete: isComplete, receiveError: nil) }
             else { self.receive(ctx) }
         })
     }
@@ -445,7 +445,7 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
         case .request(let request):
             let outcome = handleRequest(request)
             if outcome.keepAlive { ctx.buffer.consume(outcome.consumed) }
-            let shouldContinue = outcome.keepAlive && (!isComplete || !ctx.buffer.data.isEmpty) && receiveError == nil
+            let shouldContinue = outcome.keepAlive && (!isComplete || !ctx.buffer.isEmpty) && receiveError == nil
             sendAndContinue(outcome.responseData, on: ctx, shouldContinue: shouldContinue, processBuffered: true, isComplete: isComplete)
         case .errorResponse(let responseData):
             sendAndContinue(responseData, on: ctx, shouldContinue: false, processBuffered: true, isComplete: isComplete)
@@ -453,7 +453,7 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
             guard !isComplete, receiveError == nil else { return remove(ctx.connection, id: ctx.id) }
             sendAndContinue(OTLPHTTPParser.continueResponse, on: ctx, shouldContinue: true, processBuffered: false, isComplete: isComplete)
         case .incomplete:
-            if ctx.buffer.data.count > maxBufferedBytes {
+            if ctx.buffer.unreadCount > maxBufferedBytes {
                 sendAndContinue(OTLPHTTPParser.response("413 Payload Too Large"), on: ctx, shouldContinue: false, processBuffered: false, isComplete: true)
             } else if isComplete || receiveError != nil { remove(ctx.connection, id: ctx.id) }
             else { receive(ctx) }

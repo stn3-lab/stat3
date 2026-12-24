@@ -16,7 +16,12 @@ public final class MetricStore: @unchecked Sendable {
     static let defaultMaxCachedSeries = 4_096, defaultMaxCachedMetrics = 1_024
     private static let defaultMaxCachedResources = 1_024, sidecarSuffixes = ["-wal", "-shm"]
     private static let closeBusyTimeoutMs: Int32 = 100, maxSafeTimestamp: TimeInterval = 1e15
-    private let database: SQLiteDatabase, queue = DispatchQueue(label: "com.stat3.metric-store", qos: .utility), jsonDecoder = JSONDecoder()
+    private let database: SQLiteDatabase, readDatabase: SQLiteDatabase?
+    private let queue = DispatchQueue(label: "com.stat3.metric-store", qos: .utility)
+    private let readQueue = DispatchQueue(label: "com.stat3.metric-store.read", qos: .userInitiated)
+    private let jsonDecoder = JSONDecoder(), readJSONDecoder = JSONDecoder()
+    private let committedSeriesLock = NSLock()
+    private var committedSeries: [SeriesKey: CachedSeries] = [:]
     private var registeredSources: [SourceID: CachedSource] = [:], registeredResources: [StoreResourceKey: MetricAttributes] = [:]
     private var metricIDs: [MetricIdentity: CachedMetric] = [:], seriesCache: [SeriesKey: CachedSeries] = [:]
     private var watermarks: [CompactionTier: TimeInterval] = [:], prunedBefore: [CompactionTier: TimeInterval] = [:]
@@ -41,6 +46,16 @@ public final class MetricStore: @unchecked Sendable {
         }
         quarantinedCorruptPath = quarantined
         (database, watermarks, prunedBefore, needsWALTruncate, needsAutoVacuumUpgrade, lastOptimizeAt) = opened
+        if path != ":memory:" {
+            do {
+                readDatabase = try SQLiteDatabase(path: path, readOnly: true)
+            } catch {
+                database.close()
+                throw error
+            }
+        } else {
+            readDatabase = nil
+        }
     }
 
     public convenience init(url: URL) throws { try self.init(path: url.path) }
@@ -49,6 +64,7 @@ public final class MetricStore: @unchecked Sendable {
     public func close() {
         queue.sync {
             guard database.isOpen else { return }
+            if let readDatabase { readQueue.sync { readDatabase.close() } }
             database.setBusyTimeout(milliseconds: Self.closeBusyTimeoutMs)
             try? flushDirtySeries(seriesCache.values, inTransaction: true)
             _ = try? database.optimize()
@@ -60,15 +76,21 @@ public final class MetricStore: @unchecked Sendable {
     }
 
     func setCacheLimits(series: Int, metrics: Int) { queue.sync { (maxCachedSeries, maxCachedMetrics) = (series, metrics) } }
-    func setBusyTimeout(milliseconds: Int32) { queue.sync { database.setBusyTimeout(milliseconds: milliseconds) } }
+    func setBusyTimeout(milliseconds: Int32) {
+        queue.sync {
+            database.setBusyTimeout(milliseconds: milliseconds)
+            if let readDatabase { readQueue.sync { readDatabase.setBusyTimeout(milliseconds: milliseconds) } }
+        }
+    }
     func setVacuumOverride(_ override: (() throws -> Bool)?) { queue.sync { database.vacuumOverride = override } }
 
     var debugStats: DebugStats {
         queue.sync {
-            DebugStats(
+            let readerPrepares = readDatabase.map { db in readQueue.sync { db.prepareCount } } ?? 0
+            return DebugStats(
                 sourceWriteCount: sourceWriteCount, resourceWriteCount: resourceWriteCount,
                 seriesMetadataWriteCount: seriesMetadataWriteCount,
-                preparedStatementCount: database.prepareCount, optimizeCount: database.optimizeCount,
+                preparedStatementCount: database.prepareCount + readerPrepares, optimizeCount: database.optimizeCount,
                 autoVacuumMode: database.autoVacuumMode,
                 pageCount: database.probeInt64("PRAGMA page_count;"),
                 freelistCount: database.probeInt64("PRAGMA freelist_count;"),
@@ -193,6 +215,12 @@ public final class MetricStore: @unchecked Sendable {
                 (watermarks, seriesMetadataWriteCount) = (savedWatermarks, savedSeriesWrites)
                 throw error
             }
+            if !seriesUndo.isEmpty {
+                let updates = seriesUndo.keys.map { ($0, seriesCache[$0]) }
+                committedSeriesLock.withLock {
+                    for (key, value) in updates { committedSeries[key] = value }
+                }
+            }
             try? trimCachesIfNeeded()
             return written
         }
@@ -201,11 +229,23 @@ public final class MetricStore: @unchecked Sendable {
     // MARK: - Reading
 
     public func latest(for key: SeriesKey) throws -> LatestReading? {
-        try queue.sync {
-            guard let seriesID = try seriesID(for: key) else { return nil }
-            let metadata = try metadata(seriesID: seriesID)
+        try withReader { db, decoder in
+            let resolved: (id: Int64, metadata: SeriesMetadata)?
+            if let cached = committedSeriesLock.withLock({ committedSeries[key] }) {
+                resolved = try db.queryOne("\(Self.seriesMetadataSelectSQL) WHERE s.id = ?", bindings: [cached.id]) {
+                    (cached.id, try self.seriesMetadata(from: $0, cachedState: cached.current, decoder: decoder))
+                }
+            } else {
+                resolved = try db.queryOne(
+                    "\(Self.seriesMetadataWithIDSelectSQL) WHERE m.source_id = ? AND m.resource_id = ? AND m.name = ? AND s.attributes_json = ?",
+                    bindings: keyBindings(key)
+                ) {
+                    ($0.int64(at: 0), try self.seriesMetadata(from: $0, offset: 1, cachedState: nil, decoder: decoder))
+                }
+            }
+            guard let (seriesID, metadata) = resolved else { return nil }
             for resolution in Resolution.allCases {
-                if let latestPoint = try database.queryOne(resolution.latestSQL, bindings: [seriesID], point) {
+                if let latestPoint = try db.queryOne(resolution.latestSQL, bindings: [seriesID], point) {
                     return LatestReading(point: latestPoint, metadata: metadata)
                 }
             }
@@ -215,46 +255,61 @@ public final class MetricStore: @unchecked Sendable {
 
     /// Every series with raw points newer than `since`, oldest point first, for launch ring warm-up.
     public func recentSeries(since: Date, maximumPointsPerSeries: Int = 1_800) throws -> [StoredSeries] {
-        try queue.sync {
-            guard database.isOpen else { throw StoreError.closed }
+        try withReader { db, decoder in
             guard maximumPointsPerSeries > 0, let sinceTS = Self.unixTimestamp(since) else { return [] }
-            let ids = try database.queryAll(Self.recentSeriesIDsSQL, bindings: [Self.seriesFloorTimestamp(for: sinceTS)]) { $0.int64(at: 0) }
+            let committed = committedSeriesLock.withLock { committedSeries }
+            let candidates = try db.queryAll(Self.recentSeriesSQL, bindings: [Self.seriesFloorTimestamp(for: sinceTS)]) {
+                ($0.int64(at: 0), try self.seriesMetadata(from: $0, offset: 1, committed: committed, decoder: decoder))
+            }
             let sql = "SELECT ts, value FROM point_raw WHERE series_id = ? AND ts >= ? ORDER BY ts DESC LIMIT ?"
-            return try ids.compactMap { id in
-                let points = try database.queryAll(sql, bindings: [id, sinceTS, Int64(maximumPointsPerSeries)], point).reversed()
+            return try candidates.compactMap { id, meta in
+                let points = try db.queryAll(sql, bindings: [id, sinceTS, Int64(maximumPointsPerSeries)], point)
                 guard !points.isEmpty else { return nil }
-                let meta = try metadata(seriesID: id)
-                return StoredSeries(key: meta.key, descriptor: meta.descriptor, points: Array(points), expectedInterval: meta.expectedInterval)
+                return StoredSeries(key: meta.key, descriptor: meta.descriptor, points: Array(points.reversed()), expectedInterval: meta.expectedInterval)
             }
         }
     }
 
     public func series(for key: SeriesKey, from start: Date, to end: Date, resolution: Resolution = .raw) throws -> [StoredPoint] {
-        try queue.sync {
-            guard database.isOpen else { throw StoreError.closed }
+        try withReader { db, _ in
             guard let startTS = Self.unixTimestamp(start), let endTS = Self.unixTimestamp(end), startTS <= endTS,
-                  let seriesID = try seriesID(for: key) else { return [] }
-            return try database.queryAll(resolution.rangeSQL, bindings: [seriesID, startTS, endTS], point)
+                  let seriesID = try readSeriesID(for: key, in: db) else { return [] }
+            return try db.queryAll(resolution.rangeSQL, bindings: [seriesID, startTS, endTS], point)
         }
     }
 
     /// Every series seen since `since`, across all resolutions, with stored descriptors.
     public func activeSeries(since: Date) throws -> [SeriesMetadata] {
-        try queue.sync {
-            guard database.isOpen else { throw StoreError.closed }
+        try withReader { db, decoder in
             guard let sinceTS = Self.unixTimestamp(since) else { return [] }
-            return try database.queryAll(Self.activeSeriesSQL, bindings: [Self.seriesFloorTimestamp(for: sinceTS)], seriesMetadata)
-                .filter { $0.lastSeen.timeIntervalSince1970 >= sinceTS }
+            let committed = committedSeriesLock.withLock { committedSeries }
+            return try db.queryAll(Self.activeSeriesSQL, bindings: [Self.seriesFloorTimestamp(for: sinceTS)]) {
+                try self.seriesMetadata(from: $0, committed: committed, decoder: decoder)
+            }.filter { $0.lastSeen.timeIntervalSince1970 >= sinceTS }
         }
     }
 
-    public func metadata(for key: SeriesKey) throws -> SeriesMetadata? { try queue.sync { try seriesID(for: key).map(metadata(seriesID:)) } }
+    public func metadata(for key: SeriesKey) throws -> SeriesMetadata? {
+        try withReader { db, decoder in
+            if let cached = committedSeriesLock.withLock({ committedSeries[key] }) {
+                return try db.queryOne("\(Self.seriesMetadataSelectSQL) WHERE s.id = ?", bindings: [cached.id]) {
+                    try self.seriesMetadata(from: $0, cachedState: cached.current, decoder: decoder)
+                }
+            }
+            return try db.queryOne(
+                "\(Self.seriesMetadataSelectSQL) WHERE m.source_id = ? AND m.resource_id = ? AND m.name = ? AND s.attributes_json = ?",
+                bindings: keyBindings(key)
+            ) {
+                try self.seriesMetadata(from: $0, cachedState: nil, decoder: decoder)
+            }
+        }
+    }
     public func descriptor(for identity: MetricIdentity) throws -> MetricDescriptor? {
-        try queue.sync {
-            try database.queryOne(
+        try withReader { db, _ in
+            try db.queryOne(
                 "SELECT instrument, temporality, is_monotonic, unit, shape, semantics FROM metric WHERE source_id = ? AND resource_id = ? AND name = ?",
                 bindings: identityBindings(identity)
-            ) { try descriptor(from: $0, identity: identity, offset: 0) }
+            ) { try self.descriptor(from: $0, identity: identity, offset: 0) }
         }
     }
 
@@ -281,7 +336,7 @@ public final class MetricStore: @unchecked Sendable {
                     let (minuteToHour, minuteDeleted) = try maintainTier(.minuteToHour, now: nowTS, policy: policy, watermarks: &nextWatermarks, prunedBefore: &nextPruned)
                     let hourDeleted = try database.executeCached(Resolution.hour.deleteBeforeSQL, nowTS - policy.hourWindow)
                     let deletedSeriesIDs = Set(try database.queryAll(Self.expiredSeriesDeleteSQL, bindings: [expiryCutoff]) { $0.int64(at: 0) })
-                    let deletedMetrics = try database.queryAll(Self.orphanMetricDeleteSQL, bindings: [], Self.metricIdentity)
+                    let deletedMetrics = try database.queryAll(Self.orphanMetricDeleteSQL, bindings: []) { Self.metricIdentity(from: $0) }
                     let deletedResources = try Set(deletedMetrics.map { StoreResourceKey(source: $0.source, resource: $0.resource) }).filter {
                         try database.executeCached(Self.orphanResourceDeleteSQL, $0.source.rawValue, $0.resource.rawValue) > 0
                     }
@@ -298,6 +353,8 @@ public final class MetricStore: @unchecked Sendable {
                 }
                 for identity in deletedMetrics { metricIDs.removeValue(forKey: identity) }
                 for key in deletedResources { registeredResources.removeValue(forKey: key) }
+                let committedSnapshot = seriesCache
+                committedSeriesLock.withLock { committedSeries = committedSnapshot }
                 try? trimCachesIfNeeded()
 
                 let didDelete = result.rawDeleted + result.minuteDeleted + result.hourDeleted > 0
@@ -321,22 +378,25 @@ public final class MetricStore: @unchecked Sendable {
     @discardableResult
     public func clearHistory() throws -> Int {
         try queue.sync {
-            let deleted = try database.transaction {
-                var count = 0
-                for resolution in Resolution.allCases { count += try database.executeCached("DELETE FROM \(resolution.tableName)") }
-                _ = try database.executeCached("DELETE FROM series")
-                for tier in CompactionTier.allCases {
-                    try database.executeCached("DELETE FROM meta WHERE key IN (?, ?)", tier.spec.metaKey, tier.spec.pruneKey)
+            try withReaderPaused {
+                let deleted = try database.transaction {
+                    var count = 0
+                    for resolution in Resolution.allCases { count += try database.executeCached("DELETE FROM \(resolution.tableName)") }
+                    _ = try database.executeCached("DELETE FROM series")
+                    for tier in CompactionTier.allCases {
+                        try database.executeCached("DELETE FROM meta WHERE key IN (?, ?)", tier.spec.metaKey, tier.spec.pruneKey)
+                    }
+                    return count
                 }
-                return count
+                resetCaches(includeRegistries: false)
+                database.clearStatementCache()
+                readDatabase?.clearStatementCache()
+                let vacuumed = (try? database.vacuumIfUncontended()) ?? false
+                if vacuumed && database.autoVacuumMode == SQLiteDatabase.incrementalAutoVacuumMode { needsAutoVacuumUpgrade = false }
+                attemptWALTruncate()
+                if !vacuumed && path != ":memory:" { needsWALTruncate = true }
+                return deleted
             }
-            resetCaches(includeRegistries: false)
-            database.clearStatementCache()
-            let vacuumed = (try? database.vacuumIfUncontended()) ?? false
-            if vacuumed && database.autoVacuumMode == SQLiteDatabase.incrementalAutoVacuumMode { needsAutoVacuumUpgrade = false }
-            attemptWALTruncate()
-            if !vacuumed && path != ":memory:" { needsWALTruncate = true }
-            return deleted
         }
     }
 
@@ -362,7 +422,24 @@ public final class MetricStore: @unchecked Sendable {
         guard date.timeIntervalSinceReferenceDate.isFinite, ts.isFinite else { return nil }
         return maxMagnitude.map { abs(ts) <= $0 } ?? true ? ts : nil
     }
+    private func withReader<T>(_ body: (SQLiteDatabase, JSONDecoder) throws -> T) throws -> T {
+        if let readDatabase {
+            return try readQueue.sync {
+                guard readDatabase.isOpen else { throw StoreError.closed }
+                return try body(readDatabase, readJSONDecoder)
+            }
+        }
+        return try queue.sync {
+            guard database.isOpen else { throw StoreError.closed }
+            return try body(database, jsonDecoder)
+        }
+    }
+    private func withReaderPaused<T>(_ body: () throws -> T) rethrows -> T {
+        guard readDatabase != nil else { return try body() }
+        return try readQueue.sync(execute: body)
+    }
     private func identityBindings(_ identity: MetricIdentity) -> [any SQLiteBindable] { [identity.source.rawValue, identity.resource.rawValue, identity.name.rawValue] }
+    private func keyBindings(_ key: SeriesKey) -> [any SQLiteBindable] { identityBindings(key.metric) + [key.attributes.canonicalJSON] }
     private func queryRequired<T>(_ sql: String, bindings: [any SQLiteBindable], missing: String, _ map: (SQLiteStatement) throws -> T) throws -> T {
         guard let value = try database.queryOne(sql, bindings: bindings, map) else { throw StoreError.invalidData(missing) }
         return value
@@ -385,6 +462,7 @@ public final class MetricStore: @unchecked Sendable {
             (needsWALTruncate, needsAutoVacuumUpgrade, lastOptimizeAt) = (false, false, nil)
         }
         (metricIDs, seriesCache, watermarks, prunedBefore) = ([:], [:], [:], [:])
+        committedSeriesLock.withLock { committedSeries.removeAll() }
     }
     private func saveMeta(_ value: TimeInterval, key: String, into map: inout [CompactionTier: TimeInterval], tier: CompactionTier) throws {
         guard value.isFinite else { throw StoreError.invalidData("meta timestamp must be finite") }
@@ -441,6 +519,9 @@ public final class MetricStore: @unchecked Sendable {
                 .prefix(seriesCache.count - max(1, (seriesLimit * 3) / 4))
             try flushDirtySeries(victims.map(\.value), inTransaction: true)
             for (key, _) in victims { seriesCache.removeValue(forKey: key) }
+            committedSeriesLock.withLock {
+                for (key, _) in victims { committedSeries.removeValue(forKey: key) }
+            }
         }
         if metricIDs.count > metricLimit {
             pruneUnusedMetricIDs()
@@ -480,25 +561,9 @@ public final class MetricStore: @unchecked Sendable {
         return (entry.id, false)
     }
 
-    private func seriesID(for key: SeriesKey) throws -> Int64? {
-        if let cached = seriesCache[key] { return cached.id }
-        let metricLimit = max(maxCachedMetrics, 1), seriesLimit = max(maxCachedSeries, 1)
-        let metricID: Int64
-        if let cached = metricIDs[key.metric] {
-            metricID = cached.id
-        } else {
-            guard let id = try database.queryOne("SELECT id FROM metric WHERE source_id = ? AND resource_id = ? AND name = ?",
-                                                 bindings: identityBindings(key.metric), { $0.int64(at: 0) }) else { return nil }
-            if metricIDs.count >= metricLimit { pruneUnusedMetricIDs() }
-            if metricIDs.count < metricLimit { metricIDs[key.metric] = CachedMetric(id: id, descriptor: nil) }
-            metricID = id
-        }
-        let entry = try database.queryOne(
-            "SELECT id, first_seen, last_seen, expected_interval FROM series WHERE metric_id = ? AND attributes_json = ?",
-            bindings: [metricID, key.attributes.canonicalJSON], decodeCachedSeries
-        )
-        if let entry, seriesCache.count < seriesLimit { seriesCache[key] = entry }
-        return entry?.id
+    private func readSeriesID(for key: SeriesKey, in db: SQLiteDatabase) throws -> Int64? {
+        if let cached = committedSeriesLock.withLock({ committedSeries[key] }) { return cached.id }
+        return try db.queryOne(Self.seriesIDByKeySQL, bindings: keyBindings(key)) { $0.int64(at: 0) }
     }
 
     private func decodeCachedSeries(from statement: SQLiteStatement) -> CachedSeries {
@@ -506,23 +571,44 @@ public final class MetricStore: @unchecked Sendable {
         return CachedSeries(id: statement.int64(at: 0), current: state, flushed: state)
     }
 
-    private static func metricIdentity(from statement: SQLiteStatement) -> MetricIdentity { MetricIdentity(source: SourceID(rawValue: statement.string(at: 0)), resource: ResourceID(rawValue: statement.string(at: 1)), name: MetricName(rawValue: statement.string(at: 2))) }
-
-    private func metadata(seriesID: Int64) throws -> SeriesMetadata {
-        try queryRequired("\(Self.seriesMetadataSelectSQL) WHERE s.id = ?", bindings: [seriesID], missing: "missing series metadata", seriesMetadata)
+    private static func metricIdentity(from statement: SQLiteStatement, offset: Int32 = 0) -> MetricIdentity {
+        MetricIdentity(source: SourceID(rawValue: statement.string(at: offset)),
+                       resource: ResourceID(rawValue: statement.string(at: offset + 1)),
+                       name: MetricName(rawValue: statement.string(at: offset + 2)))
     }
 
-    private func seriesMetadata(from statement: SQLiteStatement) throws -> SeriesMetadata {
-        let identity = Self.metricIdentity(from: statement)
-        let descriptor = try descriptor(from: statement, identity: identity, offset: 3)
-        let attributes = try jsonDecoder.decode(MetricAttributes.self, from: Data((statement.text(at: 9) ?? "{}").utf8))
+    private func seriesMetadata(
+        from statement: SQLiteStatement, offset: Int32 = 0,
+        committed: [SeriesKey: CachedSeries], decoder: JSONDecoder
+    ) throws -> SeriesMetadata {
+        try decodeSeriesMetadata(from: statement, offset: offset, decoder: decoder) { committed[$0]?.current }
+    }
+
+    private func seriesMetadata(
+        from statement: SQLiteStatement, offset: Int32 = 0,
+        cachedState: CachedSeries.State?, decoder: JSONDecoder
+    ) throws -> SeriesMetadata {
+        try decodeSeriesMetadata(from: statement, offset: offset, decoder: decoder) { _ in cachedState }
+    }
+
+    private func decodeSeriesMetadata(
+        from statement: SQLiteStatement, offset: Int32, decoder: JSONDecoder,
+        cachedStateFor: (SeriesKey) -> CachedSeries.State?
+    ) throws -> SeriesMetadata {
+        let identity = Self.metricIdentity(from: statement, offset: offset)
+        let descriptor = try descriptor(from: statement, identity: identity, offset: offset + 3)
+        let attributes: MetricAttributes = if let json = statement.text(at: offset + 9), json != "{}" {
+            try decoder.decode(MetricAttributes.self, from: Data(json.utf8))
+        } else {
+            .empty
+        }
         let key = SeriesKey(metric: identity, attributes: attributes)
-        let cached = seriesCache[key]?.current
+        let cached = cachedStateFor(key)
         return SeriesMetadata(
             key: key, descriptor: descriptor,
-            firstSeen: Date(timeIntervalSince1970: min(statement.double(at: 10), cached?.firstSeen ?? .infinity)),
-            lastSeen: Date(timeIntervalSince1970: max(statement.double(at: 11), cached?.lastSeen ?? -.infinity)),
-            expectedInterval: cached?.expectedInterval ?? statement.optionalDouble(at: 12)
+            firstSeen: Date(timeIntervalSince1970: min(statement.double(at: offset + 10), cached?.firstSeen ?? .infinity)),
+            lastSeen: Date(timeIntervalSince1970: max(statement.double(at: offset + 11), cached?.lastSeen ?? -.infinity)),
+            expectedInterval: cached?.expectedInterval ?? statement.optionalDouble(at: offset + 12)
         )
     }
 

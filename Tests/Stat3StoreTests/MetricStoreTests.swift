@@ -97,10 +97,11 @@ final class MetricStoreTests: XCTestCase {
         ])
         XCTAssertGreaterThan(try store.maintain(now: now).rawToMinute, 0)
         let recentKey = SeriesKey(metric: descriptor.identity, attributes: recent), halfDayKey = SeriesKey(metric: descriptor.identity, attributes: halfDay), eightDayKey = SeriesKey(metric: descriptor.identity, attributes: eightDays)
-        for (key, fromTS, resolution, expected) in [
-            (recentKey, nowTS - 3_600, Resolution.raw, [4.0]), (recentKey, nowTS - 3_600, .minute, [4.0]),
+        let checks: [(SeriesKey, TimeInterval, Resolution, [Double])] = [
+            (recentKey, nowTS - 3_600, .raw, [4.0]), (recentKey, nowTS - 3_600, .minute, [4.0]),
             (halfDayKey, nowTS - 2 * 86_400, .raw, []), (halfDayKey, nowTS - 2 * 86_400, .minute, []), (halfDayKey, nowTS - 2 * 86_400, .hour, [2.0]),
-        ] { try assertSeriesValues(store, key, from: fromTS, to: nowTS, resolution: resolution, equals: expected) }
+        ]
+        for (key, fromTS, resolution, expected) in checks { try assertSeriesValues(store, key, from: fromTS, to: nowTS, resolution: resolution, equals: expected) }
         for resolution in Resolution.allCases { XCTAssertTrue(try store.series(for: eightDayKey, from: .distantPast, to: now, resolution: resolution).isEmpty, resolution.rawValue) }
         let (idemStore, idemDesc, _) = try S.openCPUFixture(), idemKey = SeriesKey(metric: idemDesc.identity, attributes: recent)
         try S.writePoints(idemStore, idemDesc, [(nowTS - 300, 1), (nowTS - 290, 3)], attributes: recent)
@@ -250,12 +251,18 @@ final class MetricStoreTests: XCTestCase {
 
     func testRetentionRollupAndRecentSeriesQueriesUseIndexesInsteadOfFullScans() throws {
         let store = try S.openStore()
-        for (sql, index, tables, label) in Resolution.allCases.map({ ($0.deleteBeforeSQL, "idx_point_\($0.rawValue)_ts", ["point_\($0.rawValue)"], "deleteBeforeSQL \($0)") }) + [
+        let deleteChecks: [(String, String, [String], String)] = Resolution.allCases.map {
+            ($0.deleteBeforeSQL, "idx_point_\($0.rawValue)_ts", ["point_\($0.rawValue)"], "deleteBeforeSQL \($0)")
+        }
+        let queryChecks: [(String, String, [String], String)] = deleteChecks + [
             (MetricStore.rollupSQL(from: .raw, to: .minute, bucket: 60), "idx_point_raw_ts", ["point_raw"], ""),
             (MetricStore.rollupSQL(from: .minute, to: .hour, bucket: 3_600), "idx_point_minute_ts", ["point_minute"], ""),
-            (MetricStore.recentSeriesIDsSQL, "idx_series_last_seen", ["point_raw", "series"], ""),
+            (MetricStore.recentSeriesSQL, "idx_series_last_seen", ["point_raw", "series", "metric"], "recentSeriesSQL"),
             (MetricStore.activeSeriesSQL, "idx_series_last_seen", ["series", "metric"], "activeSeriesSQL"),
-        ] {
+            (MetricStore.orphanMetricDeleteSQL, "idx_series_metric", ["series"], "orphanMetricDeleteSQL"),
+            (MetricStore.orphanResourceDeleteSQL, "idx_metric_source_resource", ["metric"], "orphanResourceDeleteSQL"),
+        ]
+        for (sql, index, tables, label) in queryChecks {
             let plan = try store.queryPlan(for: sql).joined(separator: " | "), msg = label.isEmpty ? plan : "\(label): \(plan)"
             XCTAssertTrue(plan.contains(index), msg)
             for table in tables { XCTAssertFalse(plan.contains("SCAN \(table)"), msg) }
@@ -428,7 +435,9 @@ final class MetricStoreTests: XCTestCase {
         let (store, descriptor, key) = try S.openCPUFixture(), oldHour: TimeInterval = 9_986_400
         try S.writePoints(store, descriptor, [(oldHour + 10, 10), (oldHour + 70, 30)])
         let initial = try store.maintain(now: S.date(t0)), watermarksBefore = store.debugStats.compactionWatermarks
-        XCTAssertTrue(try [initial.rawToMinute, initial.minuteToHour] == [2, 1] && XCTUnwrap(watermarksBefore.minute) > oldHour)
+        XCTAssertEqual(initial.rawToMinute, 2)
+        XCTAssertEqual(initial.minuteToHour, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(watermarksBefore.minute), oldHour)
         try S.writeOne(store, descriptor, 999, at: oldHour + 20)
         assertTiers(store.debugStats.compactionWatermarks, raw: watermarksBefore.raw, minute: watermarksBefore.minute)
         assertNoCompaction(try store.maintain(now: S.date(t0)))
@@ -455,7 +464,8 @@ final class MetricStoreTests: XCTestCase {
         XCTAssertEqual(store.debugStats.optimizeCount, 1)
         XCTAssertEqual(try store.maintain(now: S.date(openTS + MetricStore.optimizeInterval + 100)).rawDeleted, 10_000)
         let afterPrune = store.debugStats
-        XCTAssertTrue(afterPrune.pageCount < pagesBeforePrune && [afterPrune.freelistCount, S.walBytes(for: incURL), Int64(afterPrune.optimizeCount)] == [0, 0, 2])
+        XCTAssertLessThan(afterPrune.pageCount, pagesBeforePrune)
+        XCTAssertEqual([afterPrune.freelistCount, S.walBytes(for: incURL), Int64(afterPrune.optimizeCount)], [0, 0, 2])
         // Small steady-state rolling deletes (< 25% freelist) skip incremental_vacuum so freed pages are reused in place.
         let rollingURL = S.tempStoreURL("stat3-rolling-freelist", in: self)
         let (rollingStore, rollingDesc, _) = try S.openCPUFixture(path: rollingURL.path)
@@ -675,5 +685,79 @@ final class MetricStoreTests: XCTestCase {
         try assertLatestValue(store, key, equals: Double(totalWrites) / 100.0)
         XCTAssertEqual(try store.series(for: key, from: S.date(9_000), to: S.date(20_000)).count, totalWrites)
         try assertLatestValue(readerStore, key, equals: Double(totalWrites) / 100.0)
+    }
+
+    func testReaderConnectionServesAllQueriesDuringBlockedMaintenanceAndDoesNotPinWAL() async throws {
+        let (url, cpu, cpuKey) = try S.persistedCPUFixture("stat3-concurrent-reader", in: self)
+        let coreAttrs: MetricAttributes = ["core": "0"]
+        let coreKey = SeriesKey(metric: cpu.identity, attributes: coreAttrs)
+        let nowTS: TimeInterval = 50_000_000
+
+        try S.withPersistedStore(at: url) { store in
+            try S.writePoints(store, cpu, [(nowTS - 120, 0.2), (nowTS - 60, 0.4)], interval: 2)
+            try S.writePoints(store, cpu, [(nowTS - 90, 0.3), (nowTS - 30, 0.7)], attributes: coreAttrs, interval: 5)
+        }
+        // Force legacy auto_vacuum=NONE so maintain() invokes vacuumOverride while holding the writer queue.
+        let rawDB = try SQLiteDatabase(path: url.path)
+        try rawDB.execute("PRAGMA auto_vacuum=NONE; VACUUM;")
+        rawDB.close()
+
+        let blocker = try SQLiteDatabase(path: url.path)
+        try blocker.execute("BEGIN IMMEDIATE;")
+        let store = try MetricStore(url: url)
+        defer { store.close() }
+        XCTAssertTrue(store.debugStats.hasPendingAutoVacuumUpgrade)
+        try S.closeReader(blocker)
+
+        // Write an unflushed update (within seriesMetadataFlushInterval) so reader must merge committed cache.
+        try S.writeOne(store, cpu, 0.85, at: nowTS - 10, interval: 2)
+
+        let maintainEntered = DispatchSemaphore(value: 0)
+        let releaseMaintain = DispatchSemaphore(value: 0)
+        store.setVacuumOverride {
+            maintainEntered.signal()
+            _ = releaseMaintain.wait(timeout: .now() + 5)
+            return false
+        }
+
+        let maintainTask = Task.detached { try store.maintain(now: S.date(nowTS)) }
+        XCTAssertEqual(maintainEntered.wait(timeout: .now() + 2), .success, "maintain() must enter blocked vacuumOverride")
+
+        // While the writer queue is completely blocked in maintain(), all 6 read APIs must succeed via readQueue.
+        try assertFast("read queries must not block behind maintain()") {
+            let latest = try XCTUnwrap(store.latest(for: cpuKey))
+            XCTAssertEqual(latest.point.value, 0.85, accuracy: 0.0001)
+            XCTAssertEqual(latest.metadata.lastSeen, S.date(nowTS - 10))
+            XCTAssertEqual(try store.series(for: cpuKey, from: S.date(nowTS - 200), to: S.date(nowTS)).count, 3)
+            let active = try store.activeSeries(since: S.date(nowTS - 20))
+            XCTAssertEqual(active.map(\.key), [cpuKey])
+            let recent = try store.recentSeries(since: S.date(nowTS - 200))
+            XCTAssertEqual(Set(recent.map(\.key)), [cpuKey, coreKey])
+            XCTAssertEqual(recent.first { $0.key == cpuKey }?.points.map(\.value), [0.2, 0.4, 0.85])
+            XCTAssertEqual(recent.first { $0.key == coreKey }?.points.map(\.value), [0.3, 0.7])
+            XCTAssertEqual(try store.metadata(for: cpuKey)?.lastSeen, S.date(nowTS - 10))
+            XCTAssertEqual(try store.descriptor(for: cpu.identity), cpu)
+        }
+
+        releaseMaintain.signal()
+        _ = try await maintainTask.value
+        store.setVacuumOverride(nil)
+
+        // Idle reader connection must not pin the WAL on maintain(), clearHistory(), or close().
+        try S.writeSeries(store, cpu, count: 200, start: nowTS + 10)
+        XCTAssertGreaterThan(S.walBytes(for: url), 0)
+        _ = try store.maintain(now: S.date(nowTS + 10_000))
+        XCTAssertTrue(!store.debugStats.hasPendingWALTruncate && S.walBytes(for: url) == 0)
+
+        try S.writeSeries(store, cpu, count: 100, start: nowTS + 20_000)
+        XCTAssertGreaterThan(S.walBytes(for: url), 0)
+        _ = try store.clearHistory()
+        XCTAssertTrue(!store.debugStats.hasPendingWALTruncate && S.walBytes(for: url) == 0)
+
+        try S.writeSeries(store, cpu, count: 50, start: nowTS + 30_000)
+        XCTAssertGreaterThan(S.walBytes(for: url), 0)
+        store.close()
+        XCTAssertEqual(S.walBytes(for: url), 0)
+        XCTAssertThrowsError(try store.latest(for: cpuKey)) { XCTAssertEqual($0 as? StoreError, .closed) }
     }
 }

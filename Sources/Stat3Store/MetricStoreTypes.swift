@@ -128,8 +128,10 @@ extension MetricStore {
         let compactionWatermarks, pruneCutoffs: TierTimestamps
     }
 
-    static let recentSeriesIDsSQL = "SELECT id FROM series WHERE last_seen >= ?"
+    static let seriesIDByKeySQL = "SELECT s.id FROM series s JOIN metric m ON m.id = s.metric_id WHERE m.source_id = ? AND m.resource_id = ? AND m.name = ? AND s.attributes_json = ?"
     static let seriesMetadataSelectSQL = "SELECT m.source_id, m.resource_id, m.name, m.instrument, m.temporality, m.is_monotonic, m.unit, m.shape, m.semantics, s.attributes_json, s.first_seen, s.last_seen, s.expected_interval FROM series s JOIN metric m ON m.id = s.metric_id"
+    static let seriesMetadataWithIDSelectSQL = "SELECT s.id, m.source_id, m.resource_id, m.name, m.instrument, m.temporality, m.is_monotonic, m.unit, m.shape, m.semantics, s.attributes_json, s.first_seen, s.last_seen, s.expected_interval FROM series s JOIN metric m ON m.id = s.metric_id"
+    static let recentSeriesSQL = "\(seriesMetadataWithIDSelectSQL) WHERE s.last_seen >= ?"
     static let activeSeriesSQL = "\(seriesMetadataSelectSQL) WHERE s.last_seen >= ?"
     static let expiredSeriesDeleteSQL = "DELETE FROM series WHERE last_seen < ? "
         + Resolution.allCases.map { "AND NOT EXISTS (SELECT 1 FROM \($0.tableName) WHERE series_id = series.id)" }.joined(separator: " ")
@@ -192,6 +194,8 @@ extension MetricStore {
             CREATE TABLE IF NOT EXISTS metric (id INTEGER PRIMARY KEY AUTOINCREMENT, source_id TEXT NOT NULL, resource_id TEXT NOT NULL, name TEXT NOT NULL, instrument TEXT NOT NULL, temporality TEXT NOT NULL, is_monotonic INTEGER NOT NULL, unit TEXT NOT NULL, shape TEXT NOT NULL, semantics TEXT NOT NULL, UNIQUE (source_id, resource_id, name), FOREIGN KEY (source_id, resource_id) REFERENCES resource(source_id, id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS series (id INTEGER PRIMARY KEY AUTOINCREMENT, metric_id INTEGER NOT NULL, attributes_json TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL, expected_interval REAL, UNIQUE (metric_id, attributes_json), FOREIGN KEY (metric_id) REFERENCES metric(id) ON DELETE CASCADE);
             CREATE INDEX IF NOT EXISTS idx_series_last_seen ON series(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_series_metric ON series(metric_id);
+            CREATE INDEX IF NOT EXISTS idx_metric_source_resource ON metric(source_id, resource_id);
             \(pointTables)
             """
     }

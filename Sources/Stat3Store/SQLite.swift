@@ -46,9 +46,10 @@ final class SQLiteDatabase {
     private(set) var prepareCount = 0, optimizeCount = 0
     var vacuumOverride: (() throws -> Bool)?
 
-    init(path: String) throws {
+    init(path: String, readOnly: Bool = false) throws {
         var database: OpaquePointer?
-        let code = sqlite3_open_v2(path, &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
+        let flags: Int32 = (readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_NOMUTEX
+        let code = sqlite3_open_v2(path, &database, flags, nil)
         guard code == SQLITE_OK, let database else {
             let message = database.map { String(cString: sqlite3_errmsg($0)) } ?? "could not open \(path)"
             sqlite3_close_v2(database)
@@ -57,12 +58,19 @@ final class SQLiteDatabase {
         handle = database
         sqlite3_busy_timeout(database, Self.defaultBusyTimeoutMs)
         do {
-            try execute("""
-                PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-                PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=\(Self.defaultCacheSizeKiB);
-                PRAGMA wal_autocheckpoint=\(Self.defaultWALAutoCheckpointPages);
-                PRAGMA journal_size_limit=\(Self.defaultJournalSizeLimitBytes);
-                """)
+            if readOnly {
+                try execute("""
+                    PRAGMA query_only=ON; PRAGMA busy_timeout=\(Self.defaultBusyTimeoutMs);
+                    PRAGMA temp_store=MEMORY; PRAGMA cache_size=\(Self.defaultCacheSizeKiB);
+                    """)
+            } else {
+                try execute("""
+                    PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+                    PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=\(Self.defaultCacheSizeKiB);
+                    PRAGMA wal_autocheckpoint=\(Self.defaultWALAutoCheckpointPages);
+                    PRAGMA journal_size_limit=\(Self.defaultJournalSizeLimitBytes);
+                    """)
+            }
         } catch {
             close()
             throw error
