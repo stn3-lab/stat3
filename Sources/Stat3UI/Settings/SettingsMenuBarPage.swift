@@ -159,9 +159,17 @@ extension SettingsPageView {
         let local = entries.filter { $0.ref.source.rawValue == "local" }
         let pinned = pinnedNames.compactMap { name in local.first { $0.ref.name == name && constantTitles[$0.ref.name] == nil }.map(item) }
         let pinnedIDs = Set(pinned.map(\.entry.id))
-        let sections: [(LocalizationKey, [MetricPickerItem])] = [("settings.add.pinned", pinned)]
-            + Self.moduleDisplayOrder.map { m in (Self.moduleTitleKey(m), local.filter { PopupModule.of($0.ref.name) == m && !pinnedIDs.contains($0.id) && constantTitles[$0.ref.name] == nil }.map(item)) }
-            + [("settings.add.more", local.filter { constantTitles[$0.ref.name] != nil }.map(item)), ("settings.add.external", entries.filter { $0.ref.source.rawValue != "local" }.map(item))]
+        var sections: [(LocalizationKey, [MetricPickerItem])] = [("settings.add.pinned", pinned)]
+        for module in Self.moduleDisplayOrder {
+            let moduleItems = local
+                .filter { PopupModule.of($0.ref.name) == module && !pinnedIDs.contains($0.id) && constantTitles[$0.ref.name] == nil }
+                .map(item)
+            sections.append((Self.moduleTitleKey(module), moduleItems))
+        }
+        let more = local.filter { constantTitles[$0.ref.name] != nil }.map(item)
+        let external = entries.filter { $0.ref.source.rawValue != "local" }.map(item)
+        sections.append(("settings.add.more", more))
+        sections.append(("settings.add.external", external))
         return sections.compactMap { $0.1.isEmpty ? nil : MetricPickerGroup(title: L10n.shared.text($0.0), items: $0.1) }
     }
 }
