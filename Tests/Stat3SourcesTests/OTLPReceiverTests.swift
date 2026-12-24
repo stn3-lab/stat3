@@ -478,7 +478,7 @@ final class OTLPReceiverTests: XCTestCase {
         try await T.withRunningReceiver(capped) { _, cappedPort in
             try assertRawStatus(port: cappedPort, headers: ["Transfer-Encoding: chunked"], body: Data("7fffffffffffffff\r\n".utf8), status: "413 Payload Too Large")
         }
-        let chunkHeaders = "POST /v1/metrics HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let chunkHeaders = "POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:4318\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
         for (chunkLine, trailing, maxBodyBytes, expect413) in [
             ("7fffffffffffffff", "", Int.max, false), ("7fffffffffffffff", "{}\r\n", .max, false),
             ("7ffffffffffffffe", "{}\r\n", .max - 1, false), ("7fffffffffffffff", "{}\r\n", .max - 1, true),
@@ -776,7 +776,7 @@ final class OTLPReceiverTests: XCTestCase {
             }
         }
 
-        let chunkHeader = Data("POST /v1/metrics HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+        let chunkHeader = Data("POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:4318\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
         var oversizedChunked = ConnectionBuffer(data: chunkHeader + Data("8\r\n12345678\r\n".utf8))
         guard case .incomplete = OTLPHTTPParser.parse(&oversizedChunked, maxBodyBytes: 10) else {
             return XCTFail("first 8-byte chunk must be incomplete under 10-byte cap")
@@ -800,5 +800,98 @@ final class OTLPReceiverTests: XCTestCase {
             return XCTFail("oversized trailer must fail with 400")
         }
         T.assertHTTPResponse(String(decoding: badTrailer, as: UTF8.self), status: "400 Bad Request")
+    }
+
+    func testDNSRebindingHostAndBrowserCSRFHeadersAreRejectedWith403() async throws {
+        // Pure Host allowlist verification.
+        for allowed in ["127.0.0.1", "127.0.0.1:4318", "localhost", "LOCALHOST", "LocalHost:4318", "[::1]", "[::1]:4318"] {
+            XCTAssertTrue(OTLPHTTPParser.isAllowedLoopbackHost(allowed), "expected allowed Host '\(allowed)'")
+        }
+        for rejected in [
+            "", "evil.com", "attacker.com:4318", "127.0.0.1.evil.com", "localhost.evil.com:4318",
+            "127.0.0.2", "::1", "[::1]:", "127.0.0.1:", "127.0.0.1:99999", "127.0.0.1:abc", "[::1]extra",
+        ] {
+            XCTAssertFalse(OTLPHTTPParser.isAllowedLoopbackHost(rejected), "expected rejected Host '\(rejected)'")
+        }
+
+        let (_, port) = try await sharedRunningReceiver()
+        func rawPost(version: String = "HTTP/1.1", extraHeaders: [String]) -> Data {
+            let lines = ["POST /v1/metrics \(version)"] + extraHeaders + [
+                "Content-Type: application/json", "Content-Length: 2", "Connection: close", "", "",
+            ]
+            return Data(lines.joined(separator: "\r\n").utf8) + Self.emptyJSON
+        }
+
+        // Valid loopback Host variants succeed; HTTP/1.0 without Host is also permitted.
+        for (version, headers, label) in [
+            ("HTTP/1.1", ["Host: 127.0.0.1:\(port)"], "ipv4-port"),
+            ("HTTP/1.1", ["Host: LOCALHOST:\(port)"], "localhost-upper"),
+            ("HTTP/1.1", ["Host: [::1]:\(port)"], "ipv6-loopback"),
+            ("HTTP/1.0", [], "http10-no-host"),
+        ] {
+            T.assertHTTPResponse(try T.sendRaw(rawPost(version: version, extraHeaders: headers), port: port), status: "200 OK", label: label)
+        }
+
+        // DNS rebinding hosts and browser Origin / Sec-Fetch-Site headers are rejected with 403 Forbidden.
+        for (headers, label) in [
+            (["Host: evil.com"], "evil-host"),
+            (["Host: attacker.com:\(port)"], "attacker-host-port"),
+            (["Host: 127.0.0.1.attacker.com"], "subdomain-spoof"),
+            (["Host: 127.0.0.1:99999"], "invalid-port"),
+            (["Host: 127.0.0.1:\(port)", "Origin: https://evil.com"], "origin-header"),
+            (["Host: 127.0.0.1:\(port)", "Origin: null"], "origin-null"),
+            (["Host: 127.0.0.1:\(port)", "Sec-Fetch-Site: cross-site"], "sec-fetch-site"),
+            (["Host: 127.0.0.1:\(port)", "Sec-Fetch-Site: same-origin"], "sec-fetch-site-same-origin"),
+        ] {
+            T.assertHTTPResponse(try T.sendRaw(rawPost(extraHeaders: headers), port: port), status: "403 Forbidden", label: label)
+        }
+
+        // HTTP/1.1 missing Host or duplicate Host is rejected with 400 Bad Request.
+        T.assertHTTPResponse(try T.sendRaw(rawPost(extraHeaders: []), port: port), status: "400 Bad Request", label: "missing-host-http11")
+        T.assertHTTPResponse(try T.sendRaw(rawPost(extraHeaders: ["Host: 127.0.0.1:\(port)", "Host: localhost:\(port)"]), port: port), status: "400 Bad Request", label: "duplicate-host")
+    }
+
+    func testSlowlorisTrickleIsDisconnectedByPerRequestTotalDeadline() async throws {
+        // Idle timeout (5s) is much longer than request total deadline (0.25s).
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(connectionIdleTimeout: 5, requestTimeout: 0.25)) { receiver, port in
+            let client = try T.loopbackSocket(port: port)
+            defer { Darwin.close(client) }
+            try T.sendAll(Data("POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n".utf8), to: client)
+            await waitForConnections(receiver, equals: 1)
+
+            // Trickle 1 byte every 40ms so the idle timer keeps resetting, but the non-resetting request deadline must fire.
+            let trickleTask = Task {
+                for _ in 0..<25 {
+                    try? await Task.sleep(for: .milliseconds(40))
+                    if (try? T.sendAll(Data("X".utf8), to: client)) == nil { break }
+                }
+            }
+            await waitForConnections(receiver, equals: 0)
+            trickleTask.cancel()
+            _ = await trickleTask.value
+
+            // Fast keep-alive requests still succeed back-to-back because each completed request resets the deadline.
+            try await assertKeepAliveSequence(port: port, requests: [
+                ("fast-1", Self.contentLength(Self.emptyJSON), Self.emptyJSON, true, ["connection: keep-alive"]),
+                ("fast-2", Self.contentLength(Self.emptyJSON, close: true), Self.emptyJSON, false, ["connection: close"]),
+            ])
+        }
+    }
+
+    func testRateLimiterReturns429WhenBurstExceededAndRecoversAfterRefill() async throws {
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(rateLimitBurst: 2, rateLimitPerSecond: 10)) { _, port in
+            for idx in 0..<2 {
+                let (_, http) = try await T.post(port: port, bodyData: Self.emptyJSON)
+                XCTAssertEqual(http.statusCode, 200, "request \(idx) within burst must succeed")
+            }
+            let (_, limited) = try await T.post(port: port, bodyData: Self.emptyJSON)
+            XCTAssertEqual(limited.statusCode, 429, "request exceeding token-bucket burst must return 429")
+            XCTAssertNotNil(limited.value(forHTTPHeaderField: "Retry-After"))
+
+            // At 10 tokens/sec, 200ms refills 2 tokens so a follow-up request succeeds.
+            try await Task.sleep(for: .milliseconds(200))
+            let (_, recovered) = try await T.post(port: port, bodyData: Self.emptyJSON)
+            XCTAssertEqual(recovered.statusCode, 200, "request after token refill must succeed")
+        }
     }
 }

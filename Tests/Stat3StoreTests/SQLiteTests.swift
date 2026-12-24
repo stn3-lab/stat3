@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import Stat3Store
 
@@ -81,6 +82,7 @@ final class SQLiteTests: XCTestCase {
     func testWALBoundsPragmasAreConfiguredOnOpen() throws {
         let (database, _) = try tempDB("sqlite-wal-bounds")
         defer { database.close() }
+        XCTAssertEqual(SQLiteDatabase.defaultMaxPageCount, 65_536)
         XCTAssertEqual(try database.queryOne("PRAGMA journal_mode;") { $0.string(at: 0).lowercased() }, "wal")
         for (pragma, expected) in [
             ("synchronous", Int64(1)),
@@ -88,6 +90,7 @@ final class SQLiteTests: XCTestCase {
             ("cache_size", SQLiteDatabase.defaultCacheSizeKiB),
             ("wal_autocheckpoint", SQLiteDatabase.defaultWALAutoCheckpointPages),
             ("journal_size_limit", SQLiteDatabase.defaultJournalSizeLimitBytes),
+            ("max_page_count", SQLiteDatabase.defaultMaxPageCount),
         ] {
             XCTAssertEqual(try pragmaInt(database, pragma), expected, pragma)
         }
@@ -191,5 +194,60 @@ final class SQLiteTests: XCTestCase {
         let reopened = try SQLiteDatabase(path: url.path)
         defer { reopened.close() }
         XCTAssertEqual(try reopened.queryOne("SELECT value FROM t") { $0.int64(at: 0) }, 42)
+    }
+
+    func testSymlinkDatabaseAndSidecarPathsAreRejectedAndPermissionsAreRestricted() throws {
+        func posixMode(_ path: String) throws -> mode_t {
+            var info = stat()
+            XCTAssertEqual(lstat(path, &info), 0, "lstat failed for \(path)")
+            return info.st_mode & 0o777
+        }
+
+        let dir = try S.tempDirectory("sqlite-security", in: self)
+
+        // 1. Symlink DB path (pointing to existing file and dangling) and symlink -wal sidecar are rejected.
+        let targetDB = dir.appendingPathComponent("real.sqlite")
+        try Data("not-opened".utf8).write(to: targetDB)
+        let dbLink = dir.appendingPathComponent("link.sqlite")
+        try FileManager.default.createSymbolicLink(at: dbLink, withDestinationURL: targetDB)
+        XCTAssertThrowsError(try SQLiteDatabase(path: dbLink.path)) { error in
+            guard case StoreError.invalidData? = error as? StoreError else { return XCTFail("expected invalidData, got \(error)") }
+        }
+        XCTAssertThrowsError(try MetricStore(url: dbLink)) { error in
+            guard case StoreError.invalidData? = error as? StoreError else { return XCTFail("expected invalidData, got \(error)") }
+        }
+
+        let danglingLink = dir.appendingPathComponent("dangling.sqlite")
+        try FileManager.default.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: dir.appendingPathComponent("missing.sqlite").path)
+        XCTAssertThrowsError(try MetricStore(url: danglingLink)) { error in
+            guard case StoreError.invalidData? = error as? StoreError else { return XCTFail("expected invalidData, got \(error)") }
+        }
+
+        let sidecarTarget = dir.appendingPathComponent("sidecar-target")
+        try Data("x".utf8).write(to: sidecarTarget)
+        for suffix in ["-wal", "-journal"] {
+            let dbWithLink = dir.appendingPathComponent("sidecar\(suffix)-link.sqlite")
+            try FileManager.default.createSymbolicLink(atPath: dbWithLink.path + suffix, withDestinationPath: sidecarTarget.path)
+            XCTAssertThrowsError(try SQLiteDatabase(path: dbWithLink.path)) { error in
+                guard case StoreError.invalidData? = error as? StoreError else { return XCTFail("expected invalidData for \(suffix), got \(error)") }
+            }
+            XCTAssertThrowsError(try MetricStore(url: dbWithLink)) { error in
+                guard case StoreError.invalidData? = error as? StoreError else { return XCTFail("expected invalidData for \(suffix), got \(error)") }
+            }
+        }
+
+        // 2. Newly created parent directory gets 0700 and DB + sidecar files get 0600.
+        let nestedParent = dir.appendingPathComponent("private-store-dir", isDirectory: true)
+        let dbURL = nestedParent.appendingPathComponent("metrics.sqlite")
+        let store = try S.openStore(at: dbURL)
+        defer { store.close() }
+        let cpu = try S.cpuDescriptor()
+        try S.writeOne(store, cpu, 0.5, at: 1_700_000_000)
+
+        XCTAssertEqual(try posixMode(nestedParent.path), 0o700)
+        XCTAssertEqual(try posixMode(dbURL.path), 0o600)
+        for suffix in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: dbURL.path + suffix) {
+            XCTAssertEqual(try posixMode(dbURL.path + suffix), 0o600, "sidecar \(suffix) must be 0600")
+        }
     }
 }

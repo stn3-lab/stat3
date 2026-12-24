@@ -56,4 +56,49 @@ final class FileQuarantineTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: quarantined), Data(name.utf8))
         }
     }
+
+    func testQuarantinePrunesOlderBackupsAndSidecarsToAtMostTwoAndRejectsSymlinks() throws {
+        let dir = try StoreTestSupport.tempDirectory("stat3-quarantine-cap", in: self)
+        let file = dir.appendingPathComponent("metrics.sqlite")
+        let sidecars = ["-wal", "-shm"]
+
+        var quarantined: [URL] = []
+        for index in 0..<4 {
+            try Data("main-\(index)".utf8).write(to: file)
+            try Data("wal-\(index)".utf8).write(to: URL(fileURLWithPath: file.path + "-wal"))
+            try Data("shm-\(index)".utf8).write(to: URL(fileURLWithPath: file.path + "-shm"))
+            let moved = try FileQuarantine.quarantine(
+                at: file, sidecarSuffixes: sidecars, now: StoreTestSupport.date(1_700_000_100 + Double(index * 10))
+            )
+            quarantined.append(moved)
+        }
+
+        // Only the latest 2 backups (index 2 and 3) and their sidecars remain on disk.
+        for index in 0..<2 {
+            for suffix in ["", "-wal", "-shm"] {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: quarantined[index].path + suffix),
+                               "backup \(index)\(suffix) should have been pruned")
+            }
+        }
+        for index in 2..<4 {
+            for suffix in ["", "-wal", "-shm"] {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: quarantined[index].path + suffix),
+                              "backup \(index)\(suffix) should be retained")
+            }
+        }
+
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("metrics.sqlite.corrupt-") && !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }
+        XCTAssertEqual(remaining.count, FileQuarantine.maxRetainedBackups)
+
+        // Symlink paths must be rejected before quarantining.
+        let target = dir.appendingPathComponent("real.sqlite")
+        try Data("keep".utf8).write(to: target)
+        let link = dir.appendingPathComponent("symlink.sqlite")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertThrowsError(try FileQuarantine.quarantine(at: link, sidecarSuffixes: sidecars)) { error in
+            guard case StoreError.invalidData? = error as? StoreError else { return XCTFail("expected invalidData, got \(error)") }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+    }
 }

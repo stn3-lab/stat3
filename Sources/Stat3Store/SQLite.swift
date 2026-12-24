@@ -38,7 +38,8 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
 final class SQLiteDatabase {
     static let defaultBusyTimeoutMs: Int32 = 5_000, nonBlockingBusyTimeoutMs: Int32 = 50
     static let defaultIncrementalVacuumPages = 256, incrementalAutoVacuumMode: Int64 = 2, openOptimizeMask = 0x10002
-    static let defaultCacheSizeKiB: Int64 = -4_096, defaultWALAutoCheckpointPages: Int64 = 2_000, defaultJournalSizeLimitBytes: Int64 = 8_388_608
+    static let defaultCacheSizeKiB: Int64 = -4_096, defaultWALAutoCheckpointPages: Int64 = 2_000
+    static let defaultJournalSizeLimitBytes: Int64 = 8_388_608, defaultMaxPageCount: Int64 = 65_536
 
     private var handle: OpaquePointer?
     private var busyTimeoutMs: Int32 = SQLiteDatabase.defaultBusyTimeoutMs
@@ -46,7 +47,27 @@ final class SQLiteDatabase {
     private(set) var prepareCount = 0, optimizeCount = 0
     var vacuumOverride: (() throws -> Bool)?
 
+    static func rejectSymlinkPath(_ path: String, sidecarSuffixes: [String] = ["-wal", "-shm", "-journal"]) throws {
+        guard path != ":memory:" else { return }
+        for candidate in [path] + sidecarSuffixes.map({ path + $0 }) {
+            var info = stat()
+            if lstat(candidate, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK {
+                throw StoreError.invalidData("refusing to open symlink database path: \(candidate)")
+            }
+        }
+    }
+
+    static func restrictFilePermissions(atPath path: String, sidecarSuffixes: [String] = ["-wal", "-shm", "-journal"]) {
+        guard path != ":memory:" else { return }
+        for candidate in [path] + sidecarSuffixes.map({ path + $0 }) {
+            var info = stat()
+            guard lstat(candidate, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            _ = chmod(candidate, 0o600)
+        }
+    }
+
     init(path: String, readOnly: Bool = false) throws {
+        try Self.rejectSymlinkPath(path)
         var database: OpaquePointer?
         let flags: Int32 = (readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_NOMUTEX
         let code = sqlite3_open_v2(path, &database, flags, nil)
@@ -69,7 +90,9 @@ final class SQLiteDatabase {
                     PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=\(Self.defaultCacheSizeKiB);
                     PRAGMA wal_autocheckpoint=\(Self.defaultWALAutoCheckpointPages);
                     PRAGMA journal_size_limit=\(Self.defaultJournalSizeLimitBytes);
+                    PRAGMA max_page_count=\(Self.defaultMaxPageCount);
                     """)
+                Self.restrictFilePermissions(atPath: path)
             }
         } catch {
             close()

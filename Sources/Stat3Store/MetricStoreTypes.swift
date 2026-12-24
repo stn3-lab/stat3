@@ -201,12 +201,16 @@ extension MetricStore {
     }
 }
 
-/// Moves a corrupt file and sibling sidecars (`-wal`/`-shm`) to a timestamped `.corrupt-<epoch>` path.
+/// Moves a corrupt file and sibling sidecars (`-wal`/`-shm`) to a timestamped `.corrupt-<epoch>` path,
+/// pruning older backups so at most `maxRetainedBackups` remain on disk.
 public enum FileQuarantine {
+    public static let maxRetainedBackups = 2
+
     @discardableResult
     public static func quarantine(
         atPath path: String, sidecarSuffixes: [String] = [], now: Date = Date(), fileManager: FileManager = .default
     ) throws -> String {
+        try SQLiteDatabase.rejectSymlinkPath(path, sidecarSuffixes: sidecarSuffixes)
         let epoch = now.timeIntervalSince1970
         let stamp = epoch.isNaN ? 0 : (epoch >= Double(Int.max) ? Int.max : (epoch <= Double(Int.min) ? Int.min : Int(epoch)))
         var base = "\(path).corrupt-\(stamp)"
@@ -215,6 +219,7 @@ public enum FileQuarantine {
         for suffix in suffixes where fileManager.fileExists(atPath: path + suffix) {
             try fileManager.moveItem(atPath: path + suffix, toPath: base + suffix)
         }
+        pruneOlderBackups(forPath: path, keeping: base, sidecarSuffixes: sidecarSuffixes, fileManager: fileManager)
         return base
     }
 
@@ -223,5 +228,63 @@ public enum FileQuarantine {
         at url: URL, sidecarSuffixes: [String] = [], now: Date = Date(), fileManager: FileManager = .default
     ) throws -> URL {
         URL(fileURLWithPath: try quarantine(atPath: url.path, sidecarSuffixes: sidecarSuffixes, now: now, fileManager: fileManager))
+    }
+
+    private static func pruneOlderBackups(
+        forPath path: String, keeping currentBasePath: String, sidecarSuffixes: [String], fileManager: FileManager
+    ) {
+        let url = URL(fileURLWithPath: path)
+        let parentDir = url.deletingLastPathComponent()
+        let prefix = "\(url.lastPathComponent).corrupt-"
+        let currentBaseName = URL(fileURLWithPath: currentBasePath).lastPathComponent
+        guard let entries = try? fileManager.contentsOfDirectory(atPath: parentDir.path) else { return }
+
+        let nonEmptySidecars = sidecarSuffixes.filter { !$0.isEmpty }
+        var backupBases: Set<String> = []
+        for entry in entries where entry.hasPrefix(prefix) {
+            if let suffix = nonEmptySidecars.first(where: { entry.hasSuffix($0) }) {
+                let stripped = String(entry.dropLast(suffix.count))
+                backupBases.insert(stripped.hasPrefix(prefix) ? stripped : entry)
+            } else {
+                backupBases.insert(entry)
+            }
+        }
+        guard backupBases.count > maxRetainedBackups else { return }
+
+        let sorted = backupBases.sorted { lhs, rhs in
+            if lhs == rhs { return false }
+            if lhs == currentBaseName { return true }
+            if rhs == currentBaseName { return false }
+            let leftStamp = parsedEpoch(from: lhs, prefix: prefix), rightStamp = parsedEpoch(from: rhs, prefix: prefix)
+            if leftStamp != rightStamp { return leftStamp > rightStamp }
+            let leftMTime = modificationTime(of: parentDir.appendingPathComponent(lhs).path, fileManager: fileManager)
+            let rightMTime = modificationTime(of: parentDir.appendingPathComponent(rhs).path, fileManager: fileManager)
+            if leftMTime != rightMTime { return leftMTime > rightMTime }
+            return lhs > rhs
+        }
+
+        let suffixes = [""] + nonEmptySidecars
+        for victim in sorted.dropFirst(maxRetainedBackups) {
+            for suffix in suffixes {
+                let target = parentDir.appendingPathComponent(victim + suffix).path
+                if fileManager.fileExists(atPath: target) { try? fileManager.removeItem(atPath: target) }
+            }
+        }
+    }
+
+    private static func parsedEpoch(from name: String, prefix: String) -> Int {
+        let remainder = name.dropFirst(prefix.count)
+        guard let first = remainder.first else { return .min }
+        var index = first == "-" ? remainder.index(after: remainder.startIndex) : remainder.startIndex
+        let digitsStart = index
+        while index < remainder.endIndex, remainder[index].isASCII, remainder[index].isNumber {
+            index = remainder.index(after: index)
+        }
+        guard index > digitsStart else { return .min }
+        return Int(remainder[remainder.startIndex..<index]) ?? .min
+    }
+
+    private static func modificationTime(of path: String, fileManager: FileManager) -> TimeInterval {
+        ((try? fileManager.attributesOfItem(atPath: path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? -.infinity
     }
 }

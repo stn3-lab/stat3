@@ -25,22 +25,28 @@ public final class MetricStore: @unchecked Sendable {
     private var registeredSources: [SourceID: CachedSource] = [:], registeredResources: [StoreResourceKey: MetricAttributes] = [:]
     private var metricIDs: [MetricIdentity: CachedMetric] = [:], seriesCache: [SeriesKey: CachedSeries] = [:]
     private var watermarks: [CompactionTier: TimeInterval] = [:], prunedBefore: [CompactionTier: TimeInterval] = [:]
-    private var needsWALTruncate = false, needsAutoVacuumUpgrade = false, lastOptimizeAt: TimeInterval?
+    private var needsWALTruncate = false, needsAutoVacuumUpgrade = false, walPermissionsRestricted = false, lastOptimizeAt: TimeInterval?
     private var maxCachedSeries = defaultMaxCachedSeries, maxCachedMetrics = defaultMaxCachedMetrics
     private var sourceWriteCount = 0, resourceWriteCount = 0, seriesMetadataWriteCount = 0
 
     public init(path: String) throws {
         self.path = path
         if path != ":memory:" {
+            try SQLiteDatabase.rejectSymlinkPath(path)
+            let parentURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+            let parentExisted = FileManager.default.fileExists(atPath: parentURL.path)
             try FileManager.default.createDirectory(
-                at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true
+                at: parentURL, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
             )
+            if !parentExisted { _ = chmod(parentURL.path, 0o700) }
         }
         var quarantined: String?
         let opened: (SQLiteDatabase, [CompactionTier: TimeInterval], [CompactionTier: TimeInterval], Bool, Bool, TimeInterval?)
         do {
             opened = try Self.openAndInitialize(at: path)
         } catch StoreError.corrupt where path != ":memory:" {
+            try SQLiteDatabase.rejectSymlinkPath(path)
             quarantined = try FileQuarantine.quarantine(atPath: path, sidecarSuffixes: Self.sidecarSuffixes)
             opened = try Self.openAndInitialize(at: path)
         }
@@ -53,6 +59,7 @@ public final class MetricStore: @unchecked Sendable {
                 database.close()
                 throw error
             }
+            SQLiteDatabase.restrictFilePermissions(atPath: path, sidecarSuffixes: Self.sidecarSuffixes)
         } else {
             readDatabase = nil
         }
@@ -220,6 +227,10 @@ public final class MetricStore: @unchecked Sendable {
                 committedSeriesLock.withLock {
                     for (key, value) in updates { committedSeries[key] = value }
                 }
+            }
+            if !walPermissionsRestricted && path != ":memory:" {
+                SQLiteDatabase.restrictFilePermissions(atPath: path, sidecarSuffixes: Self.sidecarSuffixes)
+                walPermissionsRestricted = true
             }
             try? trimCachesIfNeeded()
             return written

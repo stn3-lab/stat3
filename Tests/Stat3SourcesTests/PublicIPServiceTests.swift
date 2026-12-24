@@ -192,6 +192,20 @@ final class PublicIPServiceTests: XCTestCase {
         XCTAssertEqual(partial.ipv6, "2001:db8::4")
         XCTAssertNil(partial.failure)
     }
+
+    func testDefaultSessionUsesHardenedEphemeralConfiguration() async {
+        let service = PublicIPService()
+        let session = await service.session
+        XCTAssertTrue(session !== URLSession.shared, "PublicIPService must not use URLSession.shared")
+        let config = session.configuration
+        XCTAssertFalse(config.httpShouldSetCookies)
+        XCTAssertEqual(config.httpCookieAcceptPolicy, .never)
+        XCTAssertNil(config.urlCache)
+        XCTAssertNil(config.urlCredentialStorage)
+        XCTAssertEqual(config.timeoutIntervalForRequest, 5)
+        XCTAssertEqual(config.timeoutIntervalForResource, 10)
+        XCTAssertEqual(config.httpAdditionalHeaders?["User-Agent"] as? String, "Stat3")
+    }
 }
 
 /// A URLProtocol stub: no socket, no DNS, no real request. It records exactly what `URLSession`

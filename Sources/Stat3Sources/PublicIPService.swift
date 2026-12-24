@@ -16,12 +16,25 @@ public actor PublicIPService {
     static let maxResponseBytes = 4_096
 
     private static let noRedirectDelegate = NoRedirectDelegate()
+    private static let defaultSession = URLSession(configuration: makeEphemeralConfiguration())
 
-    private let session: URLSession
+    static func makeEphemeralConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 10
+        configuration.httpAdditionalHeaders = ["User-Agent": "Stat3"]
+        return configuration
+    }
+
+    let session: URLSession
     private let timeout: TimeInterval
 
-    public init(session: URLSession = .shared, timeout: TimeInterval = 6) {
-        (self.session, self.timeout) = (session, timeout)
+    public init(session: URLSession? = nil, timeout: TimeInterval = 5) {
+        (self.session, self.timeout) = (session ?? Self.defaultSession, timeout)
     }
 
     public func fetch() async -> PublicIPAddresses {

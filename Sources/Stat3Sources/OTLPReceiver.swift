@@ -71,13 +71,22 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
     public nonisolated let batches: AsyncStream<SourceBatch>
 
     public static let defaultPort: UInt16 = 4_318, defaultMaxConcurrentConnections = 32
-    public static let defaultConnectionIdleTimeout: TimeInterval = 10
+    public static let defaultConnectionIdleTimeout: TimeInterval = 10, defaultRequestTimeout: TimeInterval = 30
+    public static let defaultRateLimitBurst: Double = 120, defaultRateLimitPerSecond: Double = 10
 
     static let maxAllowedBodyBytes = Int.max / 2 - 2
 
+    private struct LiveConnection {
+        let connection: NWConnection
+        let idleTimer: DispatchSourceTimer
+        let requestTimer: DispatchSourceTimer
+    }
+
     public let port: UInt16, endpoint: LoopbackEndpoint?
     let maxBodyBytes: Int
-    private let maxConcurrentConnections: Int, idleTimeoutNs: Int, idleLeewayNs: Int
+    private let maxConcurrentConnections: Int
+    private let idleTimeoutNs: Int, idleLeewayNs: Int
+    private let requestTimeoutNs: Int, requestLeewayNs: Int
     private let queue = DispatchQueue(label: "com.stn3.stat3.otlp.receiver", qos: .utility)
     private let continuation: AsyncStream<SourceBatch>.Continuation
     private let lock = NSLock()
@@ -87,7 +96,8 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
     private var listenerTerminated = false, stopped = false
     private var terminationWaiters: [CheckedContinuation<Void, Never>] = []
     private var readyWaiters: [UUID: CheckedContinuation<UInt16, Error>] = [:]
-    private var liveConnections: [ObjectIdentifier: (connection: NWConnection, idleTimer: DispatchSourceTimer)] = [:]
+    private var liveConnections: [ObjectIdentifier: LiveConnection] = [:]
+    private var rateLimiter: TokenBucket
     private var listenerStateValue: OTLPListenerState = .stopped
     private var listenerStateHandler: (@Sendable (OTLPListenerState) -> Void)?
     /// Bumped by `start` and `stop` so callbacks from older generations cannot overwrite newer state.
@@ -96,38 +106,57 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
 
     public convenience init(
         port: UInt16 = defaultPort, maxBodyBytes: Int = 1_048_576, bufferSize: Int = 8,
-        maxConcurrentConnections: Int = defaultMaxConcurrentConnections, connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout
+        maxConcurrentConnections: Int = defaultMaxConcurrentConnections,
+        connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout,
+        requestTimeout: TimeInterval = defaultRequestTimeout
     ) {
         self.init(endpoint: try? LoopbackEndpoint(port: port), port: port, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
-                  maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout)
+                  maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout,
+                  requestTimeout: requestTimeout)
     }
 
     public convenience init(
         endpoint: LoopbackEndpoint, maxBodyBytes: Int = 1_048_576, bufferSize: Int = 8,
-        maxConcurrentConnections: Int = defaultMaxConcurrentConnections, connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout
+        maxConcurrentConnections: Int = defaultMaxConcurrentConnections,
+        connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout,
+        requestTimeout: TimeInterval = defaultRequestTimeout
     ) {
         self.init(endpoint: endpoint, port: endpoint.port, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
-                  maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout)
+                  maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout,
+                  requestTimeout: requestTimeout)
     }
 
     /// Internal test-only receiver bound to `127.0.0.1:0` so parallel tests never collide on fixed ports.
     static func ephemeralForTesting(
         maxBodyBytes: Int = 1_048_576, bufferSize: Int = 8,
-        maxConcurrentConnections: Int = defaultMaxConcurrentConnections, connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout
+        maxConcurrentConnections: Int = defaultMaxConcurrentConnections,
+        connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout,
+        requestTimeout: TimeInterval = defaultRequestTimeout,
+        rateLimitBurst: Double = defaultRateLimitBurst,
+        rateLimitPerSecond: Double = defaultRateLimitPerSecond
     ) -> OTLPReceiver {
         OTLPReceiver(endpoint: .ephemeral, port: 0, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
-                     maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout)
+                     maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout,
+                     requestTimeout: requestTimeout, rateLimitBurst: rateLimitBurst, rateLimitPerSecond: rateLimitPerSecond)
     }
 
-    private init(
+    init(
         endpoint: LoopbackEndpoint?, port: UInt16, maxBodyBytes: Int, bufferSize: Int,
-        maxConcurrentConnections: Int, connectionIdleTimeout: TimeInterval
+        maxConcurrentConnections: Int, connectionIdleTimeout: TimeInterval,
+        requestTimeout: TimeInterval = defaultRequestTimeout,
+        rateLimitBurst: Double = defaultRateLimitBurst,
+        rateLimitPerSecond: Double = defaultRateLimitPerSecond
     ) {
         (self.endpoint, self.port) = (endpoint, port)
         self.maxBodyBytes = min(max(maxBodyBytes, 1_024), Self.maxAllowedBodyBytes)
         self.maxConcurrentConnections = max(maxConcurrentConnections, 1)
-        let timeoutNs = Self.timeoutNanoseconds(for: connectionIdleTimeout)
-        (self.idleTimeoutNs, self.idleLeewayNs) = (timeoutNs, min(250_000_000, timeoutNs / 2))
+        let idleNs = Self.timeoutNanoseconds(for: connectionIdleTimeout, default: Self.defaultConnectionIdleTimeout)
+        (self.idleTimeoutNs, self.idleLeewayNs) = (idleNs, min(250_000_000, idleNs / 2))
+        let reqNs = Self.timeoutNanoseconds(for: requestTimeout, default: Self.defaultRequestTimeout)
+        (self.requestTimeoutNs, self.requestLeewayNs) = (reqNs, min(250_000_000, reqNs / 2))
+        let burst = (rateLimitBurst.isFinite && rateLimitBurst >= 1) ? rateLimitBurst : Self.defaultRateLimitBurst
+        let refill = (rateLimitPerSecond.isFinite && rateLimitPerSecond >= 0) ? rateLimitPerSecond : Self.defaultRateLimitPerSecond
+        self.rateLimiter = TokenBucket(capacity: burst, refillPerSecond: refill, now: Self.monotonicSeconds())
         (self.batches, self.continuation) = AsyncStream.makeStream(of: SourceBatch.self, bufferingPolicy: .bufferingOldest(max(bufferSize, 1)))
     }
 
@@ -152,6 +181,7 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
         }
         for entry in connections {
             entry.idleTimer.cancel()
+            entry.requestTimer.cancel()
             entry.connection.stateUpdateHandler = nil
             entry.connection.cancel()
         }
@@ -293,6 +323,7 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
         pendingReadyWaiters.forEach { $0.resume(throwing: OTLPReceiverError.notReady) }
         for entry in connections {
             entry.idleTimer.cancel()
+            entry.requestTimer.cancel()
             entry.connection.cancel()
         }
         if let listener, let waitToken { await cancelAndWaitForTermination(listener, token: waitToken) }
@@ -371,18 +402,26 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
 
     private func accept(_ connection: NWConnection) {
         let id = ObjectIdentifier(connection)
-        let idleTimer: DispatchSourceTimer? = lock.withLock {
+        let timers: (idle: DispatchSourceTimer, request: DispatchSourceTimer)? = lock.withLock {
             guard !stopped, liveConnections.count < maxConcurrentConnections else { return nil }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.setEventHandler { [weak self, weak connection] in
+            let idle = DispatchSource.makeTimerSource(queue: queue)
+            idle.setEventHandler { [weak self, weak connection] in
                 if let self, let connection { self.remove(connection, id: id) }
             }
-            armIdleTimer(timer)
-            timer.resume()
-            liveConnections[id] = (connection, timer)
-            return timer
+            armIdleTimer(idle)
+            idle.resume()
+
+            let request = DispatchSource.makeTimerSource(queue: queue)
+            request.setEventHandler { [weak self, weak connection] in
+                if let self, let connection { self.remove(connection, id: id) }
+            }
+            armRequestTimer(request)
+            request.resume()
+
+            liveConnections[id] = LiveConnection(connection: connection, idleTimer: idle, requestTimer: request)
+            return (idle, request)
         }
-        guard let idleTimer else { return connection.cancel() }
+        guard let timers else { return connection.cancel() }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             switch state {
             case .failed, .cancelled: if let self, let connection { self.remove(connection, id: id) }
@@ -390,16 +429,20 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
-        receive(ConnectionContext(connection: connection, id: id, idleTimer: idleTimer))
+        receive(ConnectionContext(connection: connection, id: id, idleTimer: timers.idle, requestTimer: timers.request))
     }
 
     static func clampedIdleTimeout(_ timeout: TimeInterval) -> TimeInterval {
-        timeout.isNaN ? defaultConnectionIdleTimeout : min(max(timeout, 0.001), 3_600)
+        clampedTimeout(timeout, default: defaultConnectionIdleTimeout)
     }
-    private static func timeoutNanoseconds(for timeout: TimeInterval) -> Int {
-        max(Int((clampedIdleTimeout(timeout) * 1_000_000_000).rounded()), 1_000_000)
+    private static func clampedTimeout(_ timeout: TimeInterval, default fallback: TimeInterval) -> TimeInterval {
+        timeout.isNaN ? fallback : min(max(timeout, 0.001), 3_600)
+    }
+    private static func timeoutNanoseconds(for timeout: TimeInterval, default fallback: TimeInterval = defaultConnectionIdleTimeout) -> Int {
+        max(Int((clampedTimeout(timeout, default: fallback) * 1_000_000_000).rounded()), 1_000_000)
     }
     static func idleTimerLeewayNanoseconds(for timeout: TimeInterval) -> Int { min(250_000_000, timeoutNanoseconds(for: timeout) / 2) }
+    private static func monotonicSeconds() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0 }
 
     var maxBufferedBytes: Int {
         let (limit, overflow) = (min(maxBodyBytes, Int.max / 2) * 2).addingReportingOverflow(OTLPHTTPParser.maxHeaderBytes)
@@ -409,9 +452,18 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
     private func armIdleTimer(_ timer: DispatchSourceTimer) {
         timer.schedule(deadline: .now() + .nanoseconds(idleTimeoutNs), repeating: .never, leeway: .nanoseconds(idleLeewayNs))
     }
+    private func armRequestTimer(_ timer: DispatchSourceTimer) {
+        timer.schedule(deadline: .now() + .nanoseconds(requestTimeoutNs), repeating: .never, leeway: .nanoseconds(requestLeewayNs))
+    }
+    private func disarmRequestTimer(_ timer: DispatchSourceTimer) {
+        timer.schedule(deadline: .distantFuture, repeating: .never)
+    }
 
     private func remove(_ connection: NWConnection, id: ObjectIdentifier) {
-        lock.withLock { liveConnections.removeValue(forKey: id) }?.idleTimer.cancel()
+        if let entry = lock.withLock({ liveConnections.removeValue(forKey: id) }) {
+            entry.idleTimer.cancel()
+            entry.requestTimer.cancel()
+        }
         connection.cancel()
     }
 
@@ -421,6 +473,10 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
             if let data, !data.isEmpty {
                 ctx.buffer.data.append(data)
                 self.armIdleTimer(ctx.idleTimer)
+                if !ctx.hasActiveRequestDeadline {
+                    ctx.hasActiveRequestDeadline = true
+                    self.armRequestTimer(ctx.requestTimer)
+                }
             }
             self.handleBufferedData(ctx, isComplete: isComplete, receiveError: error)
         }
@@ -435,8 +491,19 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
                 return self.remove(ctx.connection, id: ctx.id)
             }
             self.armIdleTimer(ctx.idleTimer)
-            if processBuffered && !ctx.buffer.isEmpty { self.handleBufferedData(ctx, isComplete: isComplete, receiveError: nil) }
-            else { self.receive(ctx) }
+            if processBuffered {
+                if !ctx.buffer.isEmpty {
+                    ctx.hasActiveRequestDeadline = true
+                    self.armRequestTimer(ctx.requestTimer)
+                    self.handleBufferedData(ctx, isComplete: isComplete, receiveError: nil)
+                } else {
+                    ctx.hasActiveRequestDeadline = false
+                    self.disarmRequestTimer(ctx.requestTimer)
+                    self.receive(ctx)
+                }
+            } else {
+                self.receive(ctx)
+            }
         })
     }
 
@@ -466,6 +533,9 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
             (OTLPHTTPParser.response(status, bodyData: body, contentType: contentType, extraHeaders: extraHeaders, keepAlive: request.wantsKeepAlive),
              request.wantsKeepAlive, request.consumedBytes)
         }
+        if let retryAfter = checkRateLimit() {
+            return reply("429 Too Many Requests", body: Data("rate limit exceeded".utf8), extraHeaders: [("Retry-After", "\(retryAfter)")])
+        }
         let payload: Data
         if request.isGzip {
             do { payload = try OTLPGzipDecoder.decompress(request.rawBody, maxOutputBytes: maxBodyBytes) }
@@ -484,6 +554,11 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
             return reply("200 OK", body: Self.exportResponseBody(outcome: outcome, isProtobuf: request.isProtobuf),
                          contentType: request.isProtobuf ? "application/x-protobuf" : "application/json")
         } catch { return fail("400 Bad Request", text: request.isProtobuf ? "invalid OTLP protobuf" : "invalid OTLP JSON") }
+    }
+
+    private func checkRateLimit() -> Int? {
+        let now = Self.monotonicSeconds()
+        return lock.withLock { rateLimiter.consume(now: now) }
     }
 
     private func deliver(_ batch: SourceBatch) -> AsyncStream<SourceBatch>.Continuation.YieldResult {
@@ -514,10 +589,36 @@ private struct OTLPExportResponseJSON: Encodable {
     let partialSuccess: PartialSuccess
 }
 
+private struct TokenBucket: Sendable {
+    let capacity: Double, refillPerSecond: Double
+    private var tokens: Double, lastRefillSeconds: Double
+
+    init(capacity: Double, refillPerSecond: Double, now: Double) {
+        self.capacity = max(capacity, 1)
+        self.refillPerSecond = max(refillPerSecond, 0)
+        self.tokens = self.capacity
+        self.lastRefillSeconds = now
+    }
+
+    mutating func consume(_ cost: Double = 1, now: Double) -> Int? {
+        if now > lastRefillSeconds {
+            tokens = min(capacity, tokens + (now - lastRefillSeconds) * refillPerSecond)
+            lastRefillSeconds = now
+        }
+        if tokens >= cost {
+            tokens -= cost
+            return nil
+        }
+        guard refillPerSecond > 0 else { return 60 }
+        return max(1, Int(ceil((cost - tokens) / refillPerSecond)))
+    }
+}
+
 private final class ConnectionContext: @unchecked Sendable {
-    let connection: NWConnection, id: ObjectIdentifier, idleTimer: DispatchSourceTimer
+    let connection: NWConnection, id: ObjectIdentifier, idleTimer: DispatchSourceTimer, requestTimer: DispatchSourceTimer
     var buffer = ConnectionBuffer()
-    init(connection: NWConnection, id: ObjectIdentifier, idleTimer: DispatchSourceTimer) {
-        (self.connection, self.id, self.idleTimer) = (connection, id, idleTimer)
+    var hasActiveRequestDeadline = true
+    init(connection: NWConnection, id: ObjectIdentifier, idleTimer: DispatchSourceTimer, requestTimer: DispatchSourceTimer) {
+        (self.connection, self.id, self.idleTimer, self.requestTimer) = (connection, id, idleTimer, requestTimer)
     }
 }

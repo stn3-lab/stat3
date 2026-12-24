@@ -86,7 +86,7 @@ if [[ -n "$notary_profile" ]]; then
 fi
 
 mkdir -p build
-tmp_dmg="build/.Stat3-${dmg_version}.dmg.$$"
+tmp_dmg="$(mktemp "build/.Stat3-${dmg_version}.dmg.XXXXXX")"
 cp -p "$staged_dmg" "$tmp_dmg"
 mv -f "$tmp_dmg" "$dmg"
 tmp_dmg=""

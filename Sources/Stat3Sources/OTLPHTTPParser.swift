@@ -142,11 +142,20 @@ enum OTLPHTTPParser {
             guard let colon = line.firstIndex(of: ":"), isValidHeaderName(line[..<colon]) else { return .errorResponse(errorBytes("400 Bad Request")) }
             let name = line[..<colon].lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if name == "content-length", headers[name] != nil { return .errorResponse(errorBytes("400 Bad Request")) }
+            if (name == "content-length" || name == "host"), headers[name] != nil { return .errorResponse(errorBytes("400 Bad Request")) }
             headers[name] = headers[name].map { "\($0), \(value)" } ?? value
         }
         // RFC 9112 §6.1 & §6.3: forbid Transfer-Encoding with Content-Length or on HTTP/1.0.
         guard headers["transfer-encoding"] == nil || (headers["content-length"] == nil && httpVersion != "HTTP/1.0") else {
+            return .errorResponse(errorBytes("400 Bad Request"))
+        }
+        // DNS rebinding & browser CSRF guard: forbid browser fetch headers and non-loopback Host values.
+        if headers["origin"] != nil || headers["sec-fetch-site"] != nil {
+            return .errorResponse(errorBytes("403 Forbidden"))
+        }
+        if let host = headers["host"] {
+            guard isAllowedLoopbackHost(host) else { return .errorResponse(errorBytes("403 Forbidden")) }
+        } else if httpVersion == "HTTP/1.1" {
             return .errorResponse(errorBytes("400 Bad Request"))
         }
 
@@ -197,6 +206,27 @@ enum OTLPHTTPParser {
         }
         buffer.headerSearchOffset = max(0, data.endIndex - base)
         return nil
+    }
+    static func isAllowedLoopbackHost(_ value: String) -> Bool {
+        let lowered = value.trimmingCharacters(in: .whitespaces).lowercased()
+        let host: Substring, port: Substring?
+        if lowered.hasPrefix("[") {
+            guard let close = lowered.firstIndex(of: "]") else { return false }
+            host = lowered[...close]
+            let rest = lowered[lowered.index(after: close)...]
+            if rest.isEmpty { port = nil }
+            else if rest.first == ":" { port = rest.dropFirst() }
+            else { return false }
+        } else if let colon = lowered.firstIndex(of: ":") {
+            host = lowered[..<colon]
+            port = lowered[lowered.index(after: colon)...]
+        } else {
+            host = lowered[...]
+            port = nil
+        }
+        guard host == "127.0.0.1" || host == "localhost" || host == "[::1]" else { return false }
+        guard let port else { return true }
+        return !port.isEmpty && port.utf8.allSatisfy({ (0x30...0x39).contains($0) }) && UInt16(port) != nil
     }
     private static func isValidHeaderName(_ name: Substring) -> Bool {
         !name.isEmpty && name.unicodeScalars.allSatisfy {

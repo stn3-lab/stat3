@@ -26,7 +26,7 @@ jobs:
   release:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Resolve release metadata
         id: meta
@@ -63,17 +63,6 @@ jobs:
             echo "RELEASE_TAG=${tag}"
             echo "PRERELEASE=${prerelease}"
           } >> "$GITHUB_ENV"
-
-      - name: Cache SwiftPM build artifacts
-        uses: actions/cache@v5
-        with:
-          path: |
-            .build
-            .harness/.build
-          key: ${{ runner.os }}-release-spm-${{ hashFiles('Package.swift', '.harness/Package.swift', 'Sources/**', 'Tests/**', '.harness/Sources/**', '.harness/Tests/**') }}
-          restore-keys: |
-            ${{ runner.os }}-release-spm-
-            ${{ runner.os }}-spm-
 
       - name: Run package tests
         run: swift test
