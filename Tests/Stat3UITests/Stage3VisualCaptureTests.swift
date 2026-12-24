@@ -26,6 +26,68 @@ final class Stage3VisualCaptureTests: XCTestCase {
         content.layout()
         try U.captureSnapshot(content, name: "popup-dark", appearance: .darkAqua)
         try U.captureSnapshot(content, name: "popup-light", appearance: .aqua)
+
+        let emptyRows = cards.enumerated().map { PopupCardEntry(view: CardView(card: $0.element), cardIndex: $0.offset) }
+        let emptyContent = U.popupContent(rows: emptyRows)
+        emptyContent.update(.empty)
+        emptyContent.layout()
+        try U.captureSnapshot(emptyContent, name: "popup-empty-dark", appearance: .darkAqua)
+        try U.captureSnapshot(emptyContent, name: "popup-empty-light", appearance: .aqua)
+    }
+
+    func testModuleDetailPanelsRender() throws {
+        let snap = richPanelSnapshot()
+        let procs = U.sampleProcesses()
+        let panels: [(PopupModule, AppSnapshot, [ProcessSample]?, String)] = [
+            (.cpu, snap, procs, "panel-cpu-dark"),
+            (.power, snap, nil, "panel-power-dark"),
+            (.memory, snap, procs, "panel-memory-dark"),
+            (.disk, snap, procs, "panel-disk-dark"),
+            (.network, U.networkSnapshot(at: now), nil, "panel-network-dark"),
+        ]
+        for (module, panelSnap, processes, name) in panels {
+            let view = U.modulePanel(module, snapshot: panelSnap, processes: processes, showsTrendViewport: true)
+            try U.captureSnapshot(view, name: name, appearance: .darkAqua)
+        }
+    }
+
+    func testDockTileStylesRender() throws {
+        let cpuPoints = (0..<12).map { ChartPoint(timestamp: now.addingTimeInterval(Double($0 - 11) * 2), value: 0.25 + Double($0 % 5) * 0.12) }
+        let memPoints = (0..<12).map { ChartPoint(timestamp: now.addingTimeInterval(Double($0 - 11) * 2), value: 0.58) }
+        let cpuReading = ChartReading(series: [U.series(BuiltinMetrics.cpuUtilization, points: cpuPoints, at: now)])
+        let memReading = ChartReading(series: [U.series(BuiltinMetrics.memoryUtilization, points: memPoints, at: now)])
+
+        for style in DockIconStyle.allCases {
+            let tile = DockTileView(frame: DS.Metrics.dockTileBounds)
+            tile.style = style
+            tile.title = "CPU"
+            tile.secondaryTitle = "Memory"
+            tile.reading = cpuReading
+            tile.secondaryReading = memReading
+            try U.captureSnapshot(tile, name: "dock-tile-\(style.rawValue)-dark", appearance: .darkAqua, vector: false)
+            if style == .bars {
+                try U.captureSnapshot(tile, name: "dock-tile-bars-light", appearance: .aqua, vector: false)
+            }
+        }
+    }
+
+    func testAllSettingsPagesRenderInEnglishAndSimplifiedChinese() throws {
+        let pages: [SettingsWindowController.Page] = [.menuBar, .popup, .edgeStrip, .dock, .modules, .general]
+        let snap = richPanelSnapshot(machine: true)
+        for (language, suffix) in [(AppLanguage.english, "en"), (.simplifiedChinese, "zh")] {
+            try U.withLanguage(language) {
+                for pageKind in pages {
+                    let (controller, _) = try U.settingsWindow(page: pageKind, fresh: true) {
+                        $0.currentConfiguration = .factory
+                        $0.update(snapshot: snap, layout: Configuration.factory.layout(for: .menuBar))
+                    }
+                    defer { controller.window?.close() }
+                    let page = try XCTUnwrap(controller.pageView)
+                    U.layout(page)
+                    try U.captureSnapshot(page, name: "settings-\(pageKind.rawValue)-\(suffix)", appearance: .darkAqua, vector: false)
+                }
+            }
+        }
     }
 
     func testTemperatureDetailRendersGroupedAndExpanded() throws {
@@ -109,6 +171,28 @@ final class Stage3VisualCaptureTests: XCTestCase {
             ? MachineIdentity(hostName: "studio", cpuModel: "Apple M4 Pro", osVersion: "Version 27.0", architecture: "arm64")
             : nil
         return U.snapshot(series, machine: identity, at: now)
+    }
+
+    private func richPanelSnapshot(machine: Bool = false) -> AppSnapshot {
+        let base = snapshot(machine: machine)
+        let panel = U.panelSnapshot(at: now)
+        let cores = U.cpuCoreSeries(count: 10, efficiencyCount: 4, at: now, wave: true) { Double(18 + ($0 * 7) % 65) / 100 }
+        let extras: [ChartSeries] = [
+            U.panelWaveSeries(BuiltinMetrics.cpuUtilization, 0.42, at: now),
+            U.panelWaveSeries(BuiltinMetrics.powerTotal, 14.6, at: now),
+            U.series(BuiltinMetrics.load1, 2.34, at: now),
+            U.series(BuiltinMetrics.load5, 1.98, at: now),
+            U.series(BuiltinMetrics.load15, 1.72, at: now),
+            U.series(BuiltinMetrics.uptime, 86_400 * 3 + 7_200, at: now),
+        ] + U.powerComponents([("cpu", 5.2), ("gpu", 3.4), ("ane", 0.9), ("memory", 2.3)], wave: true, at: now)
+        let existingKeys = Set(extras.map(\.key) + cores.map(\.key))
+        let merged = extras + cores + panel.series.filter { !existingKeys.contains($0.key) } + base.series.filter { !existingKeys.contains($0.key) }
+        let battery = BatteryStatus(percent: 84, state: .pluggedIn, watts: 14.6, minutesRemaining: nil)
+        return AppSnapshot(
+            series: merged, hostResource: "local",
+            network: U.networkSnapshot(at: now).network,
+            machine: base.machine, battery: battery, generatedAt: now
+        )
     }
 }
 

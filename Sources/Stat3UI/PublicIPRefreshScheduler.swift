@@ -16,6 +16,8 @@ struct PublicIPRefreshScheduler {
     private var task: Task<Void, Never>?
     private var connectedNetworkSignature: [ConnectedInterfaceSignature]?
 
+    init() {}
+
     mutating func setEnabled(_ enabled: Bool) {
         isEnabled = enabled
         if !enabled {

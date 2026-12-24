@@ -229,9 +229,7 @@ public final class AppController {
 
     private func installObservers(includePower: Bool) {
         guard observers.isEmpty, appearanceObservation == nil else { return }
-        let clamp: @MainActor () -> Void = { [weak self] in self?.surfaces.clampOpenWindowsToScreens() }
-        observers.add(NSApplication.didChangeScreenParametersNotification, clamp)
-        observers.add(NSWorkspace.activeSpaceDidChangeNotification, center: workspaceNotificationCenter, clamp)
+        observers.observeScreenParameters(workspaceCenter: workspaceNotificationCenter) { [weak self] in self?.surfaces.clampOpenWindowsToScreens() }
         observers.add(NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, center: workspaceNotificationCenter) { [weak self] in self?.handleDisplayEnvironmentChange() }
         appearanceObservation = NSApp?.observe(\.effectiveAppearance, options: []) { [weak self] _, _ in
             if Thread.isMainThread { MainActor.assumeIsolated { self?.handleDisplayEnvironmentChange() } }

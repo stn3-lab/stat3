@@ -51,13 +51,10 @@ final class PopupController {
     init() {
         panel = PopupPanel.makeFloating(size: NSSize(width: DS.Metrics.popupWidth, height: 200), allowsKey: true, hidesOnDeactivate: false, becomesKeyOnlyIfNeeded: false)
         (panel.acceptsMouseMovedEvents, panel.onCancel, panels.owner) = (true, { [weak self] in self?.close() }, self)
-        for (center, name, obj, handler): (NotificationCenter, Notification.Name, Any?, @MainActor (PopupController) -> Void) in [
-            (.default, NSWindow.didResignKeyNotification, panel, { $0.dismissForFocusLoss() }),
-            (.default, NSWindow.willCloseNotification, panel, { $0.didClose() }),
-            (.default, NSApplication.didResignActiveNotification, nil, { $0.dismissForFocusLoss() }),
-            (.default, NSApplication.didChangeScreenParametersNotification, nil, { $0.screenOrSpaceDidChange() }),
-            (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification, nil, { $0.screenOrSpaceDidChange() }),
-        ] { observers.add(name, center: center, object: obj) { [weak self] in if let self { handler(self) } } }
+        observers.add(NSWindow.didResignKeyNotification, object: panel) { [weak self] in self?.dismissForFocusLoss() }
+        observers.add(NSWindow.willCloseNotification, object: panel) { [weak self] in self?.didClose() }
+        observers.add(NSApplication.didResignActiveNotification) { [weak self] in self?.dismissForFocusLoss() }
+        observers.observeScreenParameters(workspaceCenter: NSWorkspace.shared.notificationCenter) { [weak self] in self?.screenOrSpaceDidChange() }
     }
     deinit {
         drilldownHistory.task?.cancel()

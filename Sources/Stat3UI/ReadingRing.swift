@@ -158,6 +158,8 @@ struct CounterRateDifferencer {
 
     private var baselines: [SeriesKey: Baseline] = [:]
     var count: Int { baselines.count }
+
+    init() {}
     var externalCount: Int { baselines.keys.reduce(0) { $0 + ($1.metric.source != "local" ? 1 : 0) } }
     var activeIdentities: Set<MetricIdentity> { Set(baselines.keys.map(\.metric)) }
 

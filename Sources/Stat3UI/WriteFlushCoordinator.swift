@@ -12,6 +12,8 @@ struct PendingWriteBuffer {
     private(set) var expectedIntervals: [SeriesKey: TimeInterval] = [:]
     private(set) var oldestBufferedAt: Date?
 
+    init() {}
+
     var isEmpty: Bool { samples.isEmpty }
     var sampleCount: Int { samples.count }
     var seriesKeys: Dictionary<SeriesKey, [Int]>.Keys { indicesBySeries.keys }
@@ -88,6 +90,21 @@ struct WriteFlushCoordinator {
     private var registeredSources: Set<SourceID> = [], registeredResources: Set<ResourceKey> = []
     private var batchesSinceMaintenance = 0, lastMaintenanceAt: Date = .distantPast, lastFailedFlushAt: Date?
     private(set) var storeRegisterCalls = 0, storeFlushCalls = 0, storeFlushAttempts = 0, storeMaintenanceCalls = 0
+
+    init(
+        maintenanceInterval: TimeInterval, writeFlushInterval: TimeInterval,
+        writeFlushSampleThreshold: Int, maximumPendingWriteSamples: Int,
+        maximumExternalSeries: Int, retentionPolicy: RetentionPolicy,
+        defaultSourceKind: SourceKind
+    ) {
+        self.maintenanceInterval = maintenanceInterval
+        self.writeFlushInterval = writeFlushInterval
+        self.writeFlushSampleThreshold = writeFlushSampleThreshold
+        self.maximumPendingWriteSamples = maximumPendingWriteSamples
+        self.maximumExternalSeries = maximumExternalSeries
+        self.retentionPolicy = retentionPolicy
+        self.defaultSourceKind = defaultSourceKind
+    }
 
     var pendingWriteSampleCount: Int { buffer.sampleCount }
     private var failedFlushRetryInterval: TimeInterval {

@@ -104,7 +104,7 @@ extension SettingsPageView {
             }
         }
         syncEdgeDisplays(displayPopup)
-        observers.add(NSApplication.didChangeScreenParametersNotification) { [weak self, weak displayPopup] in self?.syncEdgeDisplays(displayPopup) }
+        observers.observeScreenParameters { [weak self, weak displayPopup] in self?.syncEdgeDisplays(displayPopup) }
 
         addSection("settings.group.position", rows: [
             settingChoice("settings.edge.direction", \.edgeStripEdge) { _ in refreshStage() },

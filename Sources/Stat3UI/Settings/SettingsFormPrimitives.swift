@@ -132,7 +132,10 @@ final class GroupPlateView: FlippedLeafView {
     convenience init(rows: [NSView]) {
         self.init(frame: .zero)
         wantsLayer = true
-        rows.forEach { stack.addFullWidth($0, height: $0.intrinsicContentSize.height == NSView.noIntrinsicMetric ? DS.Metrics.settingsRowHeight : nil) }
+        rows.forEach {
+            let intrinsicHeight = $0.intrinsicContentSize.height
+            stack.addFullWidth($0, height: intrinsicHeight == NSView.noIntrinsicMetric || intrinsicHeight <= 0 ? DS.Metrics.settingsRowHeight : nil)
+        }
     }
     var orderedRows: [NSView] { stack.arrangedSubviews }
     static func enclosing(_ view: NSView) -> GroupPlateView? { sequence(first: view, next: \.superview).dropFirst().first { $0 is GroupPlateView } as? GroupPlateView }
@@ -242,10 +245,12 @@ final class SurfaceSlotRow: DraggableListRow {
 @MainActor
 final class SettingsRowButton: LibraryChromeButton {
     var drawContent: ((NSRect, Bool) -> Void)?
+    private var rowHeight: CGFloat = DS.Metrics.settingsRowHeight
 
-    convenience init(label: String, help: String = "", value: String = "", onPress: (() -> Void)? = nil, draw: ((NSRect, Bool) -> Void)? = nil) {
+    convenience init(label: String, help: String = "", value: String = "", height: CGFloat = DS.Metrics.settingsRowHeight,
+                     onPress: (() -> Void)? = nil, draw: ((NSRect, Bool) -> Void)? = nil) {
         self.init(frame: .zero)
-        (self.onPress, self.drawContent, title, focusRingType, wantsLayer) = (onPress, draw, "", .none, false)
+        (self.onPress, self.drawContent, self.rowHeight, title, focusRingType, wantsLayer) = (onPress, draw, height, "", .none, false)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(label)
@@ -253,12 +258,13 @@ final class SettingsRowButton: LibraryChromeButton {
         if !value.isEmpty { setAccessibilityValue(value) }
     }
     override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: rowHeight) }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
     override func draw(_ dirtyRect: NSRect) { drawContent?(bounds, isRTL) }
     override func refreshAppearance() { needsDisplay = true }
 
     static func themeRow(title: String, detail: String, theme: ColorTheme, selected: Bool, onSelect: @escaping (ColorTheme) -> Void) -> SettingsRowButton {
-        SettingsRowButton(label: title, help: detail, value: selected ? L10n.shared.text("settings.theme.selected") : "", onPress: { onSelect(theme) }) { bounds, rtl in
+        SettingsRowButton(label: title, help: detail, value: selected ? L10n.shared.text("settings.theme.selected") : "", height: 48, onPress: { onSelect(theme) }) { bounds, rtl in
             let inset = DS.Metrics.settingsRowLabelInset, roles: [ColorRole] = [.primary, .secondary, .tertiary, .accent]
             let x0 = bounds.width - inset - (18 + CGFloat(roles.count - 1) * 15 + 14), width = max(x0 - inset - 8, 1)
             TextDraw.draw(title, in: NSRect(x: inset, y: 7, width: width, height: 18), mirroredIn: bounds, isRTL: rtl, font: DS.Font.listRow, color: DS.Color.label)

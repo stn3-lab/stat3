@@ -808,6 +808,42 @@ final class SettingsWindowTests: XCTestCase {
         }
     }
 
+    func testEverySettingsPageGroupPlateRowsHaveNonCollapsedNonOverlappingFrames() throws {
+        XCTAssertEqual(Page.allCases.count, 8)
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            try U.withLanguage(language) {
+                let h = try H(page: .overview, fresh: true) {
+                    $0.currentConfiguration = .factory
+                    $0.snapshot = U.panelSnapshot()
+                }
+                defer { h.close() }
+                for page in Page.allCases {
+                    h.select(page)
+                    let pageView = try h.pageView()
+                    U.layout(pageView)
+                    let plates = U.views(of: GroupPlateView.self, in: pageView)
+                    if page != .overview { XCTAssertFalse(plates.isEmpty, "\(page.rawValue) (\(language.rawValue)) should render at least one GroupPlateView") }
+                    for (plateIndex, plate) in plates.enumerated() {
+                        let visibleRows = plate.orderedRows.filter { !$0.isHidden }
+                        XCTAssertFalse(visibleRows.isEmpty, "\(page.rawValue) plate \(plateIndex) has no visible rows")
+                        var previousMaxY: CGFloat?
+                        for (rowIndex, row) in visibleRows.enumerated() {
+                            XCTAssertGreaterThanOrEqual(row.frame.height, 28, "\(page.rawValue) (\(language.rawValue)) plate \(plateIndex) row \(rowIndex) collapsed to height \(row.frame.height)")
+                            XCTAssertGreaterThan(row.frame.width, 0, "\(page.rawValue) (\(language.rawValue)) plate \(plateIndex) row \(rowIndex) has zero width")
+                            if let prev = previousMaxY {
+                                XCTAssertGreaterThanOrEqual(row.frame.minY, prev - 0.5, "\(page.rawValue) (\(language.rawValue)) plate \(plateIndex) row \(rowIndex) overlaps previous row (\(row.frame.minY) < \(prev))")
+                            }
+                            previousMaxY = row.frame.maxY
+                        }
+                        if let lastMaxY = previousMaxY {
+                            XCTAssertGreaterThanOrEqual(plate.bounds.height, lastMaxY - 0.5, "\(page.rawValue) (\(language.rawValue)) plate \(plateIndex) height \(plate.bounds.height) clips its rows (\(lastMaxY))")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private func text(_ key: LocalizationKey) -> String { L10n.shared.text(key) }

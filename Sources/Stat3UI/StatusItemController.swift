@@ -41,7 +41,7 @@ final class StatusItemController: NSObject {
         guard let button = statusItem.button else { return }
         (button.target, button.action, button.imagePosition, button.font) = (self, #selector(clicked), .imageOnly, DS.Font.menuBar)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        observers.add(NSApplication.didChangeScreenParametersNotification) { [weak self] in self?.screenParametersDidChange() }
+        observers.observeScreenParameters { [weak self] in self?.screenParametersDidChange() }
         showNoReading()
     }
 

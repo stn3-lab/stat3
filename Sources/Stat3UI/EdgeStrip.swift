@@ -57,17 +57,16 @@ final class EdgeStripController {
     private func setScreenObserver(active: Bool) {
         guard active else { return observers.removeAll() }
         guard observers.isEmpty else { return }
-        for (center, name, isScreen) in [(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification, true), (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification, false)] {
-            observers.add(name, center: center) { [weak self] in
-                guard let self else { return }
-                if isScreen {
-                    self.screenRecoveryCount &+= 1
-                    if self.isBusy { self.hasPlaced = false }
-                }
-                guard self.canAutoReposition, let geometry = self.geometry,
-                      isScreen || ((self.display == .active || self.display == .main) && self.panel.frame != self.stripFrame(in: geometry)) else { return }
-                self.place(in: geometry)
+        observers.observeScreenParameters(workspaceCenter: NSWorkspace.shared.notificationCenter) { [weak self] kind in
+            guard let self else { return }
+            let isScreen = kind == .screenParameters
+            if isScreen {
+                self.screenRecoveryCount &+= 1
+                if self.isBusy { self.hasPlaced = false }
             }
+            guard self.canAutoReposition, let geometry = self.geometry,
+                  isScreen || ((self.display == .active || self.display == .main) && self.panel.frame != self.stripFrame(in: geometry)) else { return }
+            self.place(in: geometry)
         }
     }
     private func stripSize(_ s: EdgeStripState? = nil, edge e: EdgeStripEdge? = nil) -> NSSize { EdgeStripLayout.size(s ?? state, edge: e ?? edge, items: references.count) }

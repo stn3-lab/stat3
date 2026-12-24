@@ -55,10 +55,14 @@ Rules:
   where they go. This keeps collectors testable in isolation and lets the probe print them.
 - `Stat3Charts` draws into a supplied rectangle; it does not create windows.
 - `Stat3UI` is the only layer that resolves localization and owns user interaction. It also hosts
-  `AppCoordinator`, which wires sources to the store and publishes immutable snapshots.
-  `AppController` is the lifecycle and wiring root; `ConfigurationSession` owns the JSON files and
-  `SurfacePresenter` drives the menu bar, popup, edge strip, Dock tile and settings window from one
-  snapshot.
+  `AppCoordinator`, which orchestrates live data through focused collaborators (`SeriesStateStore`
+  for in-memory rings, cadence caching and eviction; `WriteFlushCoordinator` for batched SQLite
+  flushes and raw-history stitching; `PublicIPRefreshScheduler` for opt-in public-IP fetches) and
+  publishes immutable `AppSnapshot`s carrying an O(1) derived lookup index and cached `Cadence`
+  entries. `AppController` is the lifecycle and wiring root; `ConfigurationSession` owns the JSON
+  files via `ConfigurationStore`; `SurfacePresenter` drives the menu bar, popup, edge strip, Dock
+  tile and settings window from one snapshot; and `PopupController` / `SettingsWindowController`
+  emit typed `PopupAction` / `SettingsAction` enums back to `AppController`.
 - The app target is thin: it composes the other layers and owns `NSApplication`.
 
 A package target is added when its first real code exists, not before. Empty modules are not
@@ -153,7 +157,9 @@ Every series carries a freshness state derived from the last sample and the seri
 The cadence is the interval the source declares, else the spacing its own samples show (the lower
 quartile, so one sleep-sized gap does not become the cadence), else nothing. Assuming one second
 where nothing was declared is what turned a source that reports every minute into a permanently
-stale leaf.
+stale leaf. `SeriesState` caches inferred `Cadence` values across appends and `AppSnapshot` carries
+both those cached cadences and an O(1) lookup index (`seriesByMetric`, `seriesByIdentity`,
+`unavailableByMetric`) so 1 Hz snapshots and freshness deadline checks do not rescan all series.
 
 Charts receive freshness with the data. A `stale` or `unavailable` series renders `—` and a
 localized reason rather than a last-known value; an `aged` one renders the value and its age. This is
@@ -167,8 +173,10 @@ failure modes; mixing them in one format makes both harder to inspect.
 ### 4.1 Choice of SQLite
 
 SQLite is in the macOS SDK (`import SQLite3`). No package is added. The store wraps the C API in a
-small typed layer: prepared statements, bindings, one serial writer, reads from a pool or a
-serialized queue.
+small typed layer: prepared statements, bindings, one serial writer connection on a dedicated write
+queue, and — for on-disk stores — a dedicated read-only WAL concurrent reader connection
+(`query_only=ON`) on its own read queue sharing a lock-protected snapshot of committed series
+metadata (synchronized with the writer only during `clearHistory()` and `close()`).
 
 Why not flat sample files: tiered flat files work for one writer and a handful of
 metrics, but Stat3 supports many sources and many series, needs range queries for arbitrary
@@ -189,8 +197,12 @@ point_minute(series_id, ts, value, PRIMARY KEY(series_id, ts))
 point_hour(series_id, ts, value, PRIMARY KEY(series_id, ts))
 ```
 
-- `metric` is unique on `(source_id, resource_id, name)`; point attributes belong to `series`.
-- `series` is unique on `(metric_id, attributes_json)` and indexed on `(last_seen)` for cold-boot and expiry lookups.
+- `metric` is unique on `(source_id, resource_id, name)` and indexed on `(source_id, resource_id)`
+  (`idx_metric_source_resource`) for foreign-key joins and cascade deletes; point attributes belong
+  to `series`.
+- `series` is unique on `(metric_id, attributes_json)`, indexed on `(last_seen)`
+  (`idx_series_last_seen`) for cold-boot and expiry lookups, and indexed on `(metric_id)`
+  (`idx_series_metric`) for foreign-key joins and cascade deletes.
 - Each `point_*` table is `WITHOUT ROWID` on `(series_id, ts)` with a secondary index on `(ts)` so compaction rollups and retention deletes use index seeks instead of table scans.
 - Times are Unix seconds as `REAL`; values are `REAL`.
 - Distribution samples are not stored in v1. The model can describe them; the store rejects them
@@ -208,10 +220,12 @@ range-based and runs in the same transaction as the insert. The database therefo
 window even if the app runs for weeks.
 
 WAL mode, `synchronous=NORMAL`, `temp_store=MEMORY`, `cache_size=-4096` (4 MiB),
-`wal_autocheckpoint=2000`, and `journal_size_limit=8388608` (8 MiB), one writer. `AppCoordinator`
-buffers incoming samples in memory and commits them in batched transactions (every 120 s or 10,000
-samples, before maintenance, on pause/sleep, and on clean shutdown) while merging buffered points
-into live `history()` queries so charts stay fresh without per-tick disk commits. Maintenance runs
+`wal_autocheckpoint=2000`, and `journal_size_limit=8388608` (8 MiB), one writer plus a concurrent
+read-only WAL reader connection for on-disk queries. `AppCoordinator` delegates write buffering to
+`WriteFlushCoordinator` (`PendingWriteBuffer`), which buffers incoming samples in memory and commits
+them in batched transactions (every 120 s or 10,000 samples, before maintenance, on pause/sleep, and
+on clean shutdown) while merging buffered points into live `history()` queries so charts stay fresh
+without per-tick disk commits. Maintenance runs
 periodically (every 10 minutes after at least 60 batches), reuses steady-state freelist pages in
 place unless freelist overhead reaches 25% or 1,024 pages, and updates `series` metadata at most
 every 5 minutes. `SQLiteDatabase` inspects `(pnLog, pnCkpt)` from `sqlite3_wal_checkpoint_v2` and
@@ -235,8 +249,11 @@ func recentSeries(since: Date, maximumPointsPerSeries: Int = 1_800) throws -> [S
 ```
 
 `Resolution` selects raw/minute/hour. `series(for:from:to:resolution:)` returns points in ascending
-time order, while `latest(for:)` and `metadata(for:)` carry `expectedInterval` and `lastSeen` so the
-UI can compute freshness. Aggregation across resources is explicit in the query, never silent.
+time order, `latest(for:)` and `metadata(for:)` carry `expectedInterval` and `lastSeen` so the UI
+can compute freshness, and `recentSeries(since:maximumPointsPerSeries:)` uses a joined
+`series JOIN metric` query filtered by `series.last_seen` on the WAL reader connection before
+fetching bounded raw points per series so launch warm-up avoids per-series metric lookups.
+Aggregation across resources is explicit in the query, never silent.
 
 ## 5. Sources
 
@@ -555,20 +572,28 @@ describes.
 ### 8.1 Configuration
 
 The settings window uses grouped rows: a section label, one rounded plate, 44 pt rows separated by a
-hairline, and switches for surfaces. `ConfigurationStore` writes two files into
-`~/Library/Application Support/Stat3/`:
+hairline, and switches for surfaces. `ConfigurationSession` owns the live files and once-installed
+declarations across launches, backed by `ConfigurationStore` reading and writing bounded JSON files
+into `~/Library/Application Support/Stat3/` (quarantining corrupt or unsupported-schema files via
+`FileQuarantine`):
 
 ```
 configuration.json   schemaVersion 2 + ordered cards for each surface + installed declaration ids
-settings.json        language, theme, appearance, chart style, popup navigation mode, edge strip,
-                     Dock tile, OTLP receiver
+settings.json        schemaVersion 1 + language, theme, appearance, chart style, popup navigation
+                     mode, edge strip, Dock tile, OTLP receiver
 declarations/        third-party declaration files, one per source
 ```
 
-Both root files are versioned, human-readable JSON. A missing or invalid file falls back to the
-factory value; the app still launches. The current implementation does not preserve unknown fields.
-History and samples live in SQLite, not here. A version 1 `configuration.json` still opens: each
-slot decodes as a card holding one chart, so the model change does not lose a user's layout.
+Both root files are versioned, human-readable JSON. `UserSettings` persists `schemaVersion: 1`
+(`UserSettings.currentSchemaVersion`) over a `@dynamicMemberLookup` `UserSettings.Storage` backing
+with lenient decoding defaults, while older unversioned `settings.json` files still decode cleanly.
+A missing or invalid file falls back to the factory value; the app still launches. The current
+implementation does not preserve unknown fields. History and samples live in SQLite, not here. A
+version 1 `configuration.json` still opens: each slot decodes as a card holding one chart, so the
+model change does not lose a user's layout. Destructive settings actions (Reset Configuration and
+Clear History) require explicit confirmation via a custom `NSPanel` sheet rather than `NSAlert`,
+and both `PopupController` and `SettingsWindowController` communicate mutations back to
+`AppController` through typed `PopupAction` and `SettingsAction` enums.
 
 The chart style decodes from a file that predates it as `fineTicks` (the key is absent), so an
 existing settings file keeps opening; the Appearance page's segmented control writes it and every

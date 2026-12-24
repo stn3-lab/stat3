@@ -30,6 +30,8 @@ func runOnMain(_ work: @escaping @MainActor @Sendable () -> Void) {
 /// Registers `NotificationCenter` observers and removes them automatically on `removeAll()` or deinit.
 @MainActor
 final class ObserverBag {
+    enum ScreenChangeKind { case screenParameters, activeSpace }
+
     nonisolated(unsafe) private var entries: [(NotificationCenter, NSObjectProtocol)] = []
     var count: Int { entries.count }
     var isEmpty: Bool { entries.isEmpty }
@@ -38,6 +40,15 @@ final class ObserverBag {
             if Thread.isMainThread { MainActor.assumeIsolated(handler) }
             else { DispatchQueue.main.async { MainActor.assumeIsolated(handler) } }
         }))
+    }
+    /// Observes `NSApplication.didChangeScreenParametersNotification` (and optionally
+    /// `NSWorkspace.activeSpaceDidChangeNotification`) with automatic teardown on `removeAll()` or `deinit`.
+    func observeScreenParameters(workspaceCenter: NotificationCenter? = nil, _ handler: @escaping @MainActor (ScreenChangeKind) -> Void) {
+        add(NSApplication.didChangeScreenParametersNotification) { handler(.screenParameters) }
+        if let workspaceCenter { add(NSWorkspace.activeSpaceDidChangeNotification, center: workspaceCenter) { handler(.activeSpace) } }
+    }
+    func observeScreenParameters(workspaceCenter: NotificationCenter? = nil, _ handler: @escaping @MainActor () -> Void) {
+        observeScreenParameters(workspaceCenter: workspaceCenter) { _ in handler() }
     }
     func removeAll() {
         entries.forEach { $0.0.removeObserver($0.1) }
