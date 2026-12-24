@@ -280,7 +280,7 @@ final class PanelRenderTests: XCTestCase {
 
         let sparse = fanSnap([(1, 1_800, 0.36)]), controller = PopupController()
         var sensorSettings = ModulePanelSettings(processCount: 0, hiddenFans: [0])
-        controller.moduleSettingsProvider = { $0 == .sensors ? sensorSettings : .default(for: $0) }
+        controller.dataSource.moduleSettings = { $0 == .sensors ? sensorSettings : .default(for: $0) }
         func livePanel() -> ModulePanelView { controller.panels.makeModulePanel(for: .sensors, snapshot: sparse, onSizeChange: {}).view }
         let liveView = livePanel(), sparseFans = try P.readouts("sensors.fans", in: liveView)
         XCTAssertTrue(sparse.fanIndices == [1] && sparseFans.map { $0.value.attributes?["fan"] } == ["1"] && liveView.readoutValueText(sparseFans[0]) == "1,800 rpm")

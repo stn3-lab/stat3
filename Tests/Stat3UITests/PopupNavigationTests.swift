@@ -30,7 +30,7 @@ final class PopupNavigationTests: XCTestCase {
         if let retryDelay { controller.panels.warmUpRetryDelay = retryDelay }
         if let now { controller.now = now }
         controller.setNavigationMode(mode)
-        (controller.processProvider, controller.historyProvider) = (processProvider, historyProvider)
+        (controller.dataSource.processes, controller.dataSource.history) = (processProvider, historyProvider)
         if let layout { show ? controller.show(layout: layout, snapshot: snapshot, button: nil) : controller.present(layout: layout, snapshot: snapshot) }
         openControllers.append(controller)
         return controller
@@ -70,7 +70,7 @@ final class PopupNavigationTests: XCTestCase {
         let snap = U.diskSnapshot(at: now), layout = SurfaceLayout(surface: .popup, cards: [BuiltinCards.disk()])
         var diskSettings = ModulePanelSettings.default(for: .disk)
         let controller = makeController(layout: layout, snapshot: snap, show: true)
-        controller.moduleSettingsProvider = { $0 == .disk ? diskSettings : .default(for: $0) }
+        controller.dataSource.moduleSettings = { $0 == .disk ? diskSettings : .default(for: $0) }
         let volumeList = try XCTUnwrap(U.views(of: VolumeListLeafView.self, in: try XCTUnwrap(controller.content)).first)
         XCTAssertEqual(volumeList.rowNames, ["Macintosh HD", "docking"])
 
@@ -84,7 +84,7 @@ final class PopupNavigationTests: XCTestCase {
 
         let (session, presenter) = try U.presenter(prefix: "stat3-disk-live", in: self)
         defer { presenter.closeAll() }
-        presenter.popup.moduleSettingsProvider = { session.settings.panelSettings(for: $0) }
+        presenter.popup.dataSource.moduleSettings = { session.settings.panelSettings(for: $0) }
         presenter.popup.show(layout: layout, snapshot: snap, button: nil)
         let presenterVolumes = try XCTUnwrap(U.views(of: VolumeListLeafView.self, in: try XCTUnwrap(presenter.popup.content)).first)
         XCTAssertEqual(presenterVolumes.rowNames, ["Macintosh HD", "docking"])

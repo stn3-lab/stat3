@@ -67,7 +67,9 @@ final class SurfacePresenter {
     )
     private(set) lazy var popup: PopupController = {
         let controller = PopupController()
-        controller.onVisibilityChange = { [weak self] in self?.onVisibilityChange?() }
+        controller.onAction = { [weak self] action in
+            if case .visibilityDidChange = action { self?.onVisibilityChange?() }
+        }
         return controller
     }()
     private(set) var edgeStripStorage: EdgeStripController?
@@ -101,15 +103,21 @@ final class SurfacePresenter {
 
     func adopt(_ controller: SettingsWindowController) {
         (settingsWindow, settingsNeedsSync) = (controller, true)
-        controller.onWillShow = { [weak self] in if let self, self.settingsNeedsSync { self.syncSettingsWindow(self.lastSnapshot) } }
-        let existingPageChange = controller.onPageChange
-        controller.onPageChange = { [weak self, weak controller] page in
-            existingPageChange?(page)
-            if let self, let controller { self.applySettingsMetadata(to: controller, page: page) }
-        }
-        controller.onVisibilityChange = { [weak self, weak controller] in
-            if controller?.isWindowVisible == false { self?.settingsNeedsSync = true }
-            self?.onVisibilityChange?()
+        let upstream = controller.onAction
+        controller.onAction = { [weak self, weak controller] action in
+            upstream?(action)
+            guard let self else { return }
+            switch action {
+            case .willShow:
+                if self.settingsNeedsSync { self.syncSettingsWindow(self.lastSnapshot) }
+            case .selectPage(let page):
+                if let controller { self.applySettingsMetadata(to: controller, page: page) }
+            case .visibilityDidChange:
+                if controller?.isWindowVisible == false { self.settingsNeedsSync = true }
+                self.onVisibilityChange?()
+            default:
+                break
+            }
         }
     }
 

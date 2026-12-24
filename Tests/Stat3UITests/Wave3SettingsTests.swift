@@ -174,10 +174,11 @@ final class Wave3SettingsTests: XCTestCase {
         let home = NSHomeDirectory()
         var cleared = false
         let h = try H(page: .diagnostics) {
-            ($0.declarationsDirectory, $0.historyDatabasePath, $0.historyDatabaseSize, $0.onClearHistory) = (
+            ($0.declarationsDirectory, $0.historyDatabasePath, $0.historyDatabaseSize) = (
                 URL(fileURLWithPath: "\(home)/Library/Application Support/Stat3/declarations"),
-                "\(home)/Library/Application Support/Stat3/history.sqlite", 2048, { cleared = true }
+                "\(home)/Library/Application Support/Stat3/history.sqlite", 2048
             )
+            $0.onAction = { if case .clearHistory = $0 { cleared = true } }
         }
         for key: LocalizationKey in ["settings.diagnostics.declarations.folder", "settings.diagnostics.history"] { h.assertKey(key, includeButtons: true) }
         h.assertText("~/Library/Application Support/Stat3", joined: true)
@@ -193,7 +194,7 @@ final class Wave3SettingsTests: XCTestCase {
         // 1. Reset… on General page: Cancel aborts, Confirm executes.
         var resetCount = 0, received: [DestructiveConfirmation] = [], shouldConfirm = false
         let general = try H(page: .general, fresh: true) {
-            $0.onResetConfiguration = { resetCount += 1 }
+            $0.onAction = { if case .resetConfiguration = $0 { resetCount += 1 } }
             $0.confirmDestructiveAction = { confirmation, _, reply in
                 received.append(confirmation)
                 reply(shouldConfirm)
@@ -215,7 +216,7 @@ final class Wave3SettingsTests: XCTestCase {
         received.removeAll()
         let diagnostics = try H(page: .diagnostics, fresh: true) {
             $0.historyDatabasePath = "/tmp/stat3-confirm-history.sqlite"
-            $0.onClearHistory = { clearCount += 1 }
+            $0.onAction = { if case .clearHistory = $0 { clearCount += 1 } }
             $0.confirmDestructiveAction = { confirmation, _, reply in
                 received.append(confirmation)
                 reply(shouldConfirm)

@@ -391,7 +391,7 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
                     confirmTitle: L10n.shared.text("settings.configuration.reset.confirmAction"),
                     cancelTitle: L10n.shared.text("settings.confirm.cancel")
                 )) { [weak self] in
-                    self?.applyConfiguration(.factory, .factory, status: "settings.configuration.resetDone") { $0.onResetConfiguration?() }
+                    self?.applyConfiguration(.factory, .factory, status: "settings.configuration.resetDone") { $0.onAction?(.resetConfiguration) }
                 }
             },
         ]), wrapsDetail: true)
@@ -431,7 +431,7 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
     /// Reads and validates the whole file before applying anything: a corrupt backup leaves disk untouched.
     func importConfiguration(from url: URL) throws {
         let backup = try ConfigurationBackup.decoded(contentsOf: url)
-        applyConfiguration(backup.settings, backup.configuration, status: "settings.configuration.imported") { $0.onApplyBackup?(backup) }
+        applyConfiguration(backup.settings, backup.configuration, status: "settings.configuration.imported") { $0.onAction?(.applyBackup(backup)) }
     }
     private func runBackupPanel(open: Bool, failedKey: LocalizationKey, perform: (URL) throws -> Void) {
         let panel: NSSavePanel = open ? NSOpenPanel() : NSSavePanel()

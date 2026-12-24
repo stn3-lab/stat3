@@ -482,13 +482,13 @@ final class AppControllerPowerTests: XCTestCase {
                 trigger()
                 XCTAssertTrue(app.surfaces.statusItemUpdateCount > statusBefore && app.surfaces.dockUpdateCount > dockBefore)
             }
-            assertSurfaceRefresh { app.surfaces.settingsWindow?.onApplyBackup?(ConfigurationBackup(settings: files.loadSettings(), configuration: backup)) }
+            assertSurfaceRefresh { app.surfaces.settingsWindow?.onAction?(.applyBackup(ConfigurationBackup(settings: files.loadSettings(), configuration: backup))) }
             XCTAssertTrue(app.surfaces.edgeStripStorage?.isVisible == true && app.surfaces.popup.rows.map(\.view.card.id) == [gpuCard.id] && app.surfaces.settingsWindow?.currentConfiguration == backup)
             await assertEventually("replaceConfiguration must recompute CollectionDemand while paused") { await source.lastDemand == .all }
 
             app.togglePopup()
             app.surfaces.settingsWindow?.window?.close()
-            assertSurfaceRefresh { app.surfaces.settingsWindow?.onResetConfiguration?() }
+            assertSurfaceRefresh { app.surfaces.settingsWindow?.onAction?(.resetConfiguration) }
             XCTAssertEqual(files.loadConfiguration().layouts.map(\.metrics), Configuration.factory.layouts.map(\.metrics))
         }
     }

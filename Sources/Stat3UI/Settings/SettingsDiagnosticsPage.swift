@@ -24,7 +24,7 @@ extension SettingsPageView {
                 confirmTitle: L10n.shared.text("settings.diagnostics.history.clear.confirmAction"),
                 cancelTitle: L10n.shared.text("settings.confirm.cancel")
             )) { [weak self] in
-                self?.controller?.onClearHistory?()
+                self?.controller?.onAction?(.clearHistory)
             }
         }
         let historyRow = infoRow("settings.diagnostics.history", detail: "", control: makeSettingsStack([historyReveal, historyClear]))
@@ -32,7 +32,7 @@ extension SettingsPageView {
         let declarationSummaryRow = infoRow("settings.diagnostics.declarations.folder", detail: "", control: declarationReveal)
         let policy = controller?.historyPolicy ?? RetentionPolicy(), presetState = localAIPresetState(snapshot)
         let presetButton = actionButton(presetState == .absent ? "settings.diagnostics.preset.install" : "settings.diagnostics.preset.reload", id: "diagnostics.preset") { [weak self] in
-            self?.controller?.onInstallLocalAIPreset?()
+            self?.controller?.onAction?(.installLocalAIPreset)
         }
         presetButton.isEnabled = controller?.declarationsDirectory != nil
         let retentionUnits: (TimeInterval, TimeInterval) -> Int = { seconds, unit in
@@ -83,7 +83,7 @@ extension SettingsPageView {
             for (row, detail) in zip(declRows, declDetails) { row.setDetail(detail) }
             historyRow.setDetail(self.historyStatusDetail())
             let historyAvailable = self.controller?.historyDatabasePath != nil
-            (historyReveal.isEnabled, historyClear.isEnabled, declarationReveal.isEnabled) = (historyAvailable, historyAvailable && self.controller?.onClearHistory != nil, self.controller?.declarationsDirectory != nil)
+            (historyReveal.isEnabled, historyClear.isEnabled, declarationReveal.isEnabled) = (historyAvailable, historyAvailable && self.controller?.onAction != nil, self.controller?.declarationsDirectory != nil)
             if let machine = snapshot.machine {
                 let text = L10n.shared.text("settings.diagnostics.machine", machine.summary)
                 if machineLabel?.stringValue != text { machineLabel?.stringValue = text }

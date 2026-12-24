@@ -213,9 +213,9 @@ final class ControlLibraryTests: XCTestCase {
                 XCTAssertTrue(diskTile.previewRenderCount == baseRenders + 1 && cpuTile.previewRenderCount == initialCPURenders, "step \(expectedDelta)")
             }
 
-            // PopupController threads moduleSettingsProvider?(.disk) into the Control Library window.
+            // PopupController threads dataSource.moduleSettings(.disk) into the Control Library window.
             let controller = PopupController()
-            controller.moduleSettingsProvider = { $0 == .disk ? hiddenDocking : .default(for: $0) }
+            controller.dataSource.moduleSettings = { $0 == .disk ? hiddenDocking : .default(for: $0) }
             controller.beginEditing(layout: SurfaceLayout(surface: .popup, cards: [BuiltinCards.cpu()]), snapshot: snap, button: nil)
             defer { controller.close() }
             let lib = try XCTUnwrap(controller.library?.library)

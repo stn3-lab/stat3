@@ -281,10 +281,57 @@ final class ConfigurationStoreTests: XCTestCase {
         let expected = UserSettings(edgeStripEnabled: true, otlpPort: 14_318)
         XCTAssertEqual([loaded, restored], [expected, expected])
     }
+
+    func testSettingsJSONWritesExplicitSchemaVersionOneAndDecodesLegacyFiles() throws {
+        try store.saveSettings(UserSettings(theme: .reef, otlpPort: 14_318))
+        let settingsData = try Data(contentsOf: store.settingsURL)
+        let settingsObject = try XCTUnwrap(JSONSerialization.jsonObject(with: settingsData) as? [String: Any])
+        XCTAssertEqual(settingsObject["schemaVersion"] as? Int, UserSettings.currentSchemaVersion)
+        XCTAssertEqual(store.loadSettings(), UserSettings(theme: .reef, otlpPort: 14_318))
+
+        let backupData = try ConfigurationBackup(settings: UserSettings(theme: .orchid), configuration: .factory).encoded()
+        let backupRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: backupData) as? [String: Any])
+        let backupSettings = try XCTUnwrap(backupRoot["settings"] as? [String: Any])
+        XCTAssertEqual(backupSettings["schemaVersion"] as? Int, UserSettings.currentSchemaVersion)
+
+        // Legacy file without schemaVersion still decodes cleanly as v1.
+        try writeSettings(#"{"theme":"orchid","otlpPort":14318}"#)
+        let legacy = store.loadSettings()
+        XCTAssertEqual(legacy.theme, .orchid)
+        XCTAssertEqual(legacy.otlpPort, 14_318)
+    }
 }
 
 @MainActor
 final class ConfigurationSessionTests: XCTestCase {
+    func testConfigurationSessionRecordsAndClearsLastSaveErrorOnWriteFailureAndRecovery() throws {
+        let directory = try UITestSupport.tempDirectory(prefix: "stat3-session-save-error", in: self)
+        let store = ConfigurationStore(directory: directory)
+        let session = ConfigurationSession(files: store)
+        XCTAssertNil(session.lastSaveError)
+
+        // Block atomic write to settings.json by placing a non-empty directory at settingsURL.
+        try FileManager.default.createDirectory(at: store.settingsURL, withIntermediateDirectories: true)
+        try Data("blocker".utf8).write(to: store.settingsURL.appendingPathComponent("sentinel"))
+        session.updateSettings { $0.theme = .orchid }
+        XCTAssertNotNil(session.lastSaveError, "failed settings save must surface lastSaveError instead of swallowing it")
+
+        // Removing the obstruction allows subsequent saves to succeed and clear lastSaveError.
+        try FileManager.default.removeItem(at: store.settingsURL)
+        session.updateSettings { $0.theme = .reef }
+        XCTAssertNil(session.lastSaveError)
+        XCTAssertEqual(store.loadSettings().theme, .reef)
+
+        // Same behavior for configuration.json save failures and recovery.
+        try FileManager.default.createDirectory(at: store.configurationURL, withIntermediateDirectories: true)
+        try Data("blocker".utf8).write(to: store.configurationURL.appendingPathComponent("sentinel"))
+        session.setLayout(SurfaceLayout(surface: .dock, cards: []))
+        XCTAssertNotNil(session.lastSaveError)
+
+        try FileManager.default.removeItem(at: store.configurationURL)
+        session.setLayout(SurfaceLayout(surface: .dock, cards: []))
+        XCTAssertNil(session.lastSaveError)
+    }
     func testHistoryDatabaseSizeIncludesWALAndSHMSidecars() throws {
         let directory = try UITestSupport.tempDirectory(prefix: "stat3-session-size", in: self)
         let session = ConfigurationSession(files: ConfigurationStore(directory: directory))

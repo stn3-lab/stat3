@@ -4,6 +4,18 @@ import Stat3Model
 import Stat3Sources
 import Stat3Store
 
+enum SettingsAction {
+    case applyBackup(ConfigurationBackup)
+    case resetConfiguration
+    case clearHistory
+    case installLocalAIPreset
+    case selectPage(SettingsWindowController.Page)
+    case editPopup
+    case updateLayout(SurfaceLayout)
+    case willShow
+    case visibilityDidChange
+}
+
 /// Confirmation copy for an explicit destructive action triggered by the user.
 struct DestructiveConfirmation: Equatable {
     let title: String, message: String, confirmTitle: String, cancelTitle: String
@@ -40,9 +52,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var historyDatabasePath: String?, historyDatabaseSize: Int64?, historyClearFailed = false
     var backupStatus: LocalizationKey?, localAIPresetStatus: LocalAIPresetStatus?
     var pasteboard: NSPasteboard = .general, copyText: ((String, NSPasteboard) -> Bool)?
-    var onApplyBackup: ((ConfigurationBackup) -> Void)?, onLayoutChange: ((SurfaceLayout) -> Void)?, onPageChange: ((Page) -> Void)?
-    var onResetConfiguration: (() -> Void)?, onClearHistory: (() -> Void)?, onInstallLocalAIPreset: (() -> Void)?
-    var onEditPopup: (() -> Void)?, onWillShow: (() -> Void)?, onVisibilityChange: (() -> Void)?
+    var onAction: ((SettingsAction) -> Void)?
     /// Test hook for destructive action confirmation; `nil` presents a modal sheet in production.
     var confirmDestructiveAction: ((DestructiveConfirmation, NSWindow?, @escaping @MainActor (Bool) -> Void) -> Void)?
     /// Injectable hook for macOS Reduce Transparency; defaults to the live workspace setting.
@@ -82,12 +92,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             openModule = targetModule
             if targetChanged { lastScrollOrigin = .zero }
         }
-        onWillShow?()
+        onAction?(.willShow)
         let rebuiltShell = ensureShell()
         if !rebuiltShell, targetChanged { show(page: selectedPage, scrollOrigin: nil) }
         if let window { WindowPresentation.present(window, makeKey: true, activateApp: activateApp) }
         if !rebuiltShell, !targetChanged { refreshPageIfPossible() }
-        onVisibilityChange?()
+        onAction?(.visibilityDidChange)
     }
 
     @discardableResult
@@ -96,7 +106,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if changed, window?.firstResponder is NSTextView { window?.makeFirstResponder(nil) }
         selectedPage = page
         if settings.settingsPage != page.rawValue { settings.settingsPage = page.rawValue }
-        if changed { onPageChange?(page) }
+        if changed { onAction?(.selectPage(page)) }
         return changed
     }
 
@@ -109,7 +119,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scroll?.documentView = nil
         (scroll, sidebar, pageView, lastScrollOrigin) = (nil, nil, nil, .zero)
         window?.contentView = NSView(frame: .zero)
-        onVisibilityChange?()
+        onAction?(.visibilityDidChange)
     }
 
     func windowDidBecomeKey(_ notification: Notification) { refreshPageIfPossible() }
@@ -158,7 +168,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private func refreshPageIfPossible() {
         guard Self.shouldRepaint(window), pageView?.isDraggingChecklist != true, pageView != nil else { return }
-        onWillShow?()
+        onAction?(.willShow)
         if needsRebuild { rebuild() } else { refreshInPlace() }
     }
 
@@ -240,7 +250,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func applyLayout(_ updated: SurfaceLayout) {
         currentConfiguration.setLayout(updated)
-        onLayoutChange?(updated)
+        onAction?(.updateLayout(updated))
         refreshInPlace()
     }
 

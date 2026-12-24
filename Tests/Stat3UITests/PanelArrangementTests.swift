@@ -100,8 +100,8 @@ final class PanelArrangementTests: XCTestCase {
         var settings = ModulePanelSettings.default(for: .cpu)
         settings.hiddenRows = ["cpu.load"]
         let controller = PopupController()
-        controller.moduleSettingsProvider = { $0 == .cpu ? settings : .default(for: $0) }
-        controller.onPanelRowsChange = { if $0 == .cpu { (settings.rowOrder, settings.hiddenRows) = ($1, Set($2)) } }
+        controller.dataSource.moduleSettings = { $0 == .cpu ? settings : .default(for: $0) }
+        controller.onAction = { if case .updatePanelRows(.cpu, let order, let hidden) = $0 { (settings.rowOrder, settings.hiddenRows) = (order, Set(hidden)) } }
         controller.beginEditing(layout: U.popupLayout(modules: [.cpu]), snapshot: .empty, button: nil)
         defer { controller.close() }
         controller.content?.onSelectCard?(0)

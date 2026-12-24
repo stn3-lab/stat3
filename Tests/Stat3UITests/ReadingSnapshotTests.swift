@@ -161,6 +161,91 @@ final class ReadingSnapshotTests: XCTestCase {
         XCTAssertTrue(nonFull.points == [point(50, 10), point(51, 11)] && nonFull.latest == point(51, 11))
     }
 
+    func testIndexedSnapshotLookupMatchesCanonicalLinearSemanticsAcrossManyExternalSeries() throws {
+        var allSeries: [ChartSeries] = [
+            series(name: BuiltinMetrics.cpuUtilization.name, values: [0.25]),
+            series(name: BuiltinMetrics.fanSpeed.name, values: [1_200]),
+            series(name: BuiltinMetrics.fanSpeed.name, attributes: ["fan": "0"], values: [1_200]),
+            series(name: BuiltinMetrics.fanSpeed.name, attributes: ["fan": "1"], values: [1_800]),
+        ]
+        var unavailable: [MetricIdentity: UnavailableReason] = [
+            MetricIdentity(source: "local", resource: "local", name: BuiltinMetrics.gpuTemperature.name): .unsupported,
+            MetricIdentity(source: "otlp", resource: "host-05", name: "ai.queue.depth"): .sourceError("timeout"),
+            MetricIdentity(source: "otlp", resource: "host-02", name: "ai.queue.depth"): .permissionDenied,
+            MetricIdentity(source: "otlp", resource: "host-09", name: "ai.queue.depth"): .noData,
+        ]
+        for hostIndex in stride(from: 24, through: 0, by: -1) {
+            let resource = ResourceID(rawValue: String(format: "host-%02d", hostIndex))
+            for shard in ["b", "a"] {
+                let key = SeriesKey(
+                    metric: MetricIdentity(source: "otlp", resource: resource, name: "ai.tokens.rate"),
+                    attributes: ["shard": shard, "tier": hostIndex % 2 == 0 ? "fast" : "slow"]
+                )
+                let point = ChartPoint(timestamp: now, value: Double(hostIndex * 10 + (shard == "a" ? 1 : 2)))
+                allSeries.append(ChartSeries(
+                    key: key,
+                    display: MetricDisplay(title: .literal("Tokens"), format: .number(fractionDigits: 0), role: .primary),
+                    points: [point], latest: point, freshness: .fresh(receivedAt: now), expectedInterval: 1
+                ))
+            }
+            if hostIndex == 3 {
+                let plainKey = SeriesKey(metric: MetricIdentity(source: "otlp", resource: resource, name: "ai.tokens.rate"))
+                let point = ChartPoint(timestamp: now, value: 999)
+                allSeries.append(ChartSeries(
+                    key: plainKey,
+                    display: MetricDisplay(title: .literal("Tokens"), format: .number(fractionDigits: 0), role: .primary),
+                    points: [point], latest: point, freshness: .fresh(receivedAt: now), expectedInterval: 1
+                ))
+            }
+        }
+        allSeries.sort { SeriesKey.canonicalOrder($0.key, $1.key) }
+
+        var snapshot = AppSnapshot(series: allSeries, unavailable: unavailable, hostResource: "local", generatedAt: now)
+        let refs: [MetricRef] = [
+            .local(BuiltinMetrics.cpuUtilization.name),
+            .local(BuiltinMetrics.fanSpeed.name),
+            .local(BuiltinMetrics.fanSpeed.name, attributes: ["fan": "1"]),
+            MetricRef(source: "otlp", resource: .all, name: "ai.tokens.rate"),
+            MetricRef(source: "otlp", resource: .all, name: "ai.tokens.rate", attributes: ["shard": "a"]),
+            MetricRef(source: "otlp", resource: .all, name: "ai.tokens.rate", attributes: ["shard": "a", "tier": "fast"]),
+            MetricRef(source: "otlp", resource: .id("host-03"), name: "ai.tokens.rate"),
+            MetricRef(source: "otlp", resource: .id("host-03"), name: "ai.tokens.rate", attributes: ["shard": "b"]),
+            MetricRef(source: "otlp", resource: .id("host-04"), name: "ai.tokens.rate"),
+            MetricRef(source: "otlp", resource: .thisHost, name: "ai.tokens.rate"),
+            MetricRef(source: "otlp", resource: .id("host-99"), name: "ai.tokens.rate"),
+        ]
+        for ref in refs {
+            let expected = AppSnapshot.matching(snapshot.series, for: ref, hostResource: snapshot.hostResource, key: \.key)
+            XCTAssertEqual(snapshot.matchingSeries(for: ref), expected, "indexed lookup diverged for \(ref)")
+        }
+
+        // Canonical ordering preserved across `.all` with attribute filter.
+        let shardAMatches = snapshot.matchingSeries(for: MetricRef(source: "otlp", resource: .all, name: "ai.tokens.rate", attributes: ["shard": "a"]))
+        XCTAssertEqual(shardAMatches.count, 25)
+        XCTAssertEqual(shardAMatches.first?.key.metric.resource, "host-00")
+        XCTAssertEqual(shardAMatches.last?.key.metric.resource, "host-24")
+
+        // O(1) unavailableReason matches `.thisHost`, `.id`, and lexicographically smallest `.all`.
+        XCTAssertEqual(snapshot.unavailableReason(for: .local(BuiltinMetrics.gpuTemperature.name)), .unsupported)
+        XCTAssertEqual(snapshot.unavailableReason(for: MetricRef(source: "otlp", resource: .id("host-05"), name: "ai.queue.depth")), .sourceError("timeout"))
+        XCTAssertEqual(snapshot.unavailableReason(for: MetricRef(source: "otlp", resource: .all, name: "ai.queue.depth")), .permissionDenied)
+        XCTAssertNil(snapshot.unavailableReason(for: MetricRef(source: "otlp", resource: .thisHost, name: "ai.queue.depth")))
+
+        let noHost = AppSnapshot(series: allSeries, unavailable: unavailable, hostResource: nil, generatedAt: now)
+        XCTAssertTrue(noHost.matchingSeries(for: .local(BuiltinMetrics.cpuUtilization.name)).isEmpty)
+        XCTAssertNil(noHost.unavailableReason(for: .local(BuiltinMetrics.gpuTemperature.name)))
+
+        // Mutating `series` / `unavailable` updates derived indexes and preserves value equality.
+        let withCadence = snapshot.withCachedCadences([allSeries[0].key: .observed(2)])
+        XCTAssertEqual(withCadence, snapshot)
+        unavailable[MetricIdentity(source: "otlp", resource: "host-00", name: "ai.queue.depth")] = .notMonitored
+        snapshot.unavailable = unavailable
+        XCTAssertEqual(snapshot.unavailableReason(for: MetricRef(source: "otlp", resource: .all, name: "ai.queue.depth")), .notMonitored)
+        snapshot.series = [series(name: BuiltinMetrics.memoryUtilization.name, values: [0.6])]
+        XCTAssertTrue(snapshot.matchingSeries(for: .local(BuiltinMetrics.cpuUtilization.name)).isEmpty)
+        XCTAssertEqual(snapshot.reading(for: .local(BuiltinMetrics.memoryUtilization.name)).primaryValue, 0.6)
+    }
+
     private func series(name: MetricName, attributes: MetricAttributes = [:], values: [Double]) -> ChartSeries {
         UITestSupport.series(name: name, values: values, attributes: attributes, at: now)
     }

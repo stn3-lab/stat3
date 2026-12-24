@@ -130,7 +130,7 @@ final class PopupKeyboardTests: XCTestCase {
     func testCloseTeardownAndRTLArrowNavigation() throws {
         for trigger: (PopupController) -> Void in [{ $0.panel.cancelOperation(nil) }, { $0.panel.close() }] {
             let controller = PopupController()
-            controller.processProvider = { [] }
+            controller.dataSource.processes = { [] }
             controller.show(layout: twoCardPopup(), snapshot: .empty, button: nil)
             controller.hoverCard(0)
             XCTAssertTrue(controller.keyMonitor != nil && controller.panels.hasSecondary && controller.panels.hasActiveProcessTimer)

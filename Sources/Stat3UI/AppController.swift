@@ -99,23 +99,8 @@ public final class AppController {
             ({ [weak self] in self?.showSettings() }, { [weak self] in self?.showSettings(page: .menuBar) }, { [weak self] in self?.surfaces.closeActiveWindow() })
         surfaces.mainMenu.onMinimize = { [weak self] in if let w = self?.surfaces.settingsWindow?.window, w.isVisible { w.miniaturize(nil) } }
         let popup = surfaces.popup
-        (popup.onLayoutChange, popup.onEditRequested, popup.onSettingsRequested, popup.onPauseRequested) =
-            ({ [weak self] in self?.applyLayout($0) }, { [weak self] in self?.editPopupLayout() }, { [weak self] in self?.showSettings() }, { [weak self] in self?.togglePause() })
-        (popup.historyProvider, popup.historyWindowAvailability, popup.processProvider) =
-            ({ [weak self] in await self?.coordinator?.history(for: $0, window: $1) ?? ChartReading() },
-             { [weak self] window in (self?.coordinator?.historyPolicy).map(window.isAvailable) ?? true },
-             { [weak self] in await self?.coordinator?.processes() })
-        popup.onOpenProcess = {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor") {
-                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-            }
-        }
-        (popup.onOpenNetworkSettings, popup.moduleSettingsProvider, popup.combineProcessesProvider, popup.toolRowProvider) =
-            ({ [weak self] in self?.showSettings(page: .modules, module: .network) }, { [weak self] in self?.settings.panelSettings(for: $0) ?? .default(for: $0) },
-             { [weak self] in self?.settings.combineProcesses ?? false }, { [weak self] in self?.settings.toolRow ?? .factory })
-        popup.onToolRowChange = { [weak self] row in self?.mutateExternalSettings { $0.toolRow = row } }
-        popup.onHistoryWindowChange = { [weak self] module, window in self?.mutateExternalSettings { $0[panel: module].historyWindow = window } }
-        popup.onPanelRowsChange = { [weak self] module, order, hidden in self?.mutateExternalSettings { ($0[panel: module].rowOrder, $0[panel: module].hiddenRows) = (order, Set(hidden)) } }
+        popup.dataSource = makePopupDataSource()
+        popup.onAction = { [weak self] in self?.handlePopupAction($0) }
         popup.setNavigationMode(settings.popupNavigationMode)
         popup.setPaused(settings.collectionPaused)
         surfaces.onEdgeStripMove = { [weak self] in self?.handleEdgeStripMove(edge: $0, offset: $1) }
@@ -379,10 +364,53 @@ public final class AppController {
     func editPopupLayout() {
         guard surfaces.safeModeReason == nil else { return }
         guard settings.popupEnabled else { return showSettings(page: .popup) }
-        surfaces.popup.surfaceAtPoint = { [weak self] in self?.surfaces.surface(at: $0) }
-        surfaces.popup.onMoveSlotToSurface = { [weak self] in self?.move(slot: $0, to: $1) }
-        surfaces.popup.onDropTargetChanged = { [weak self] in self?.surfaces.highlightDropTarget($0) }
         surfaces.popup.beginEditing(layout: layout(for: .popup), snapshot: snapshot, button: surfaces.statusItem.button)
+    }
+
+    private func makePopupDataSource() -> PopupDataSource {
+        PopupDataSource(
+            moduleSettings: { [weak self] in self?.settings.panelSettings(for: $0) ?? .default(for: $0) },
+            combineProcesses: { [weak self] in self?.settings.combineProcesses ?? false },
+            toolRow: { [weak self] in self?.settings.toolRow ?? .factory },
+            historyWindowAvailability: { [weak self] window in (self?.coordinator?.historyPolicy).map(window.isAvailable) ?? true },
+            history: { [weak self] in await self?.coordinator?.history(for: $0, window: $1) ?? ChartReading() },
+            processes: { [weak self] in await self?.coordinator?.processes() },
+            surfaceAtPoint: { [weak self] in self?.surfaces.surface(at: $0) }
+        )
+    }
+
+    private func handlePopupAction(_ action: PopupAction) {
+        switch action {
+        case .updateLayout(let layout): applyLayout(layout)
+        case .requestEdit: editPopupLayout()
+        case .requestSettings: showSettings()
+        case .requestPause: togglePause()
+        case .openProcessMonitor:
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor") {
+                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            }
+        case .openNetworkSettings: showSettings(page: .modules, module: .network)
+        case .updateToolRow(let row): mutateExternalSettings { $0.toolRow = row }
+        case .updateHistoryWindow(let module, let window): mutateExternalSettings { $0[panel: module].historyWindow = window }
+        case .updatePanelRows(let module, let order, let hidden):
+            mutateExternalSettings { ($0[panel: module].rowOrder, $0[panel: module].hiddenRows) = (order, Set(hidden)) }
+        case .moveSlotToSurface(let id, let surface): move(slot: id, to: surface)
+        case .changeDropTarget(let target): surfaces.highlightDropTarget(target)
+        case .visibilityDidChange: updateCollectionDemand()
+        }
+    }
+
+    private func handleSettingsAction(_ action: SettingsAction) {
+        switch action {
+        case .applyBackup(let backup): replaceConfiguration(backup.configuration)
+        case .resetConfiguration: replaceConfiguration(.factory)
+        case .clearHistory: clearHistory()
+        case .installLocalAIPreset: installLocalAIPreset()
+        case .selectPage(let page): persistSettingsPage(page)
+        case .editPopup: editPopupLayout()
+        case .updateLayout(let layout): applyLayout(layout)
+        case .willShow, .visibilityDidChange: break
+        }
     }
 
     private func move(slot id: UUID, to surface: SurfaceKind) {
@@ -436,11 +464,7 @@ public final class AppController {
             persistSettingsPage(initialPage)
             let created = SettingsWindowController(settings: settings, initialPage: initialPage) { [weak self] in self?.updateSettings($0) }
             (created.historyPolicy, created.loginItemService) = (coordinator?.historyPolicy ?? RetentionPolicy(), loginItemService)
-            (created.onApplyBackup, created.onResetConfiguration, created.onClearHistory, created.onInstallLocalAIPreset) =
-                ({ [weak self] in self?.replaceConfiguration($0.configuration) }, { [weak self] in self?.replaceConfiguration(.factory) },
-                 { [weak self] in self?.clearHistory() }, { [weak self] in self?.installLocalAIPreset() })
-            (created.onPageChange, created.onEditPopup, created.onLayoutChange) =
-                ({ [weak self] in self?.persistSettingsPage($0) }, { [weak self] in self?.editPopupLayout() }, { [weak self] in self?.applyLayout($0) })
+            created.onAction = { [weak self] in self?.handleSettingsAction($0) }
             surfaces.adopt(created)
             return created
         }()

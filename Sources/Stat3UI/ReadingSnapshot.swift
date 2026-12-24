@@ -6,12 +6,35 @@ import Stat3Sources
 /// Everything a surface needs for one render pass. It is immutable so the UI can hand it between
 /// tasks without sharing mutable caches.
 public struct AppSnapshot: Hashable, Sendable {
-    public var series: [ChartSeries], descriptors: [MetricIdentity: MetricDescriptor], unavailable: [MetricIdentity: UnavailableReason]
+    private struct MetricLookupKey: Hashable, Sendable { let source: SourceID, name: MetricName }
+    /// Derived O(1) lookup tables rebuilt when `series` or `unavailable` changes. Excluded from
+    /// `Equatable`/`Hashable` so snapshots with identical public fields always compare equal.
+    private struct SnapshotIndex: Hashable, Sendable {
+        var seriesByMetric: [MetricLookupKey: [Int]] = [:]
+        var seriesByIdentity: [MetricIdentity: [Int]] = [:]
+        var unavailableByMetric: [MetricLookupKey: UnavailableReason] = [:]
+        var cadences: [SeriesKey: Cadence] = [:]
+
+        static func == (lhs: Self, rhs: Self) -> Bool { true }
+        func hash(into hasher: inout Hasher) {}
+    }
+
+    public var series: [ChartSeries] {
+        didSet {
+            (index.seriesByMetric, index.seriesByIdentity) = Self.buildSeriesIndex(series)
+            index.cadences.removeAll()
+        }
+    }
+    public var descriptors: [MetricIdentity: MetricDescriptor]
+    public var unavailable: [MetricIdentity: UnavailableReason] {
+        didSet { index.unavailableByMetric = Self.buildUnavailableIndex(unavailable) }
+    }
     public var hostResource: ResourceID?, storeError: String?, network: NetworkDetails?, sourceHealth: [SourceID: SourceHealth]
     public var otlpListener: OTLPListenerState?, declarations: [SourceDeclaration]
     public var volumeClasses: [String: VolumeClass], volumeActivity: [String: VolumeActivity], diskByteTotals: DiskByteTotals?
     public var machine: MachineIdentity?, publicIP: PublicIPAddresses?, bootTime: Date?, battery: BatteryStatus?
     public var generatedAt: Date, revision: UInt64
+    private var index: SnapshotIndex
 
     public init(
         series: [ChartSeries] = [], descriptors: [MetricIdentity: MetricDescriptor] = [:],
@@ -28,12 +51,81 @@ public struct AppSnapshot: Hashable, Sendable {
         (self.declarations, self.volumeClasses, self.volumeActivity, self.diskByteTotals) = (declarations, volumeClasses, volumeActivity, diskByteTotals)
         (self.machine, self.publicIP, self.bootTime, self.battery) = (machine, publicIP, bootTime, battery)
         (self.generatedAt, self.revision) = (generatedAt, revision)
+        let (byMetric, byIdentity) = Self.buildSeriesIndex(series)
+        self.index = SnapshotIndex(
+            seriesByMetric: byMetric,
+            seriesByIdentity: byIdentity,
+            unavailableByMetric: Self.buildUnavailableIndex(unavailable)
+        )
+    }
+
+    func withCachedCadences(_ cadences: [SeriesKey: Cadence]) -> AppSnapshot {
+        var copy = self
+        copy.index.cadences = cadences
+        return copy
+    }
+
+    func cachedCadence(for key: SeriesKey) -> Cadence? { index.cadences[key] }
+
+    private static func buildSeriesIndex(
+        _ series: [ChartSeries]
+    ) -> (byMetric: [MetricLookupKey: [Int]], byIdentity: [MetricIdentity: [Int]]) {
+        guard !series.isEmpty else { return ([:], [:]) }
+        var byMetric: [MetricLookupKey: [Int]] = Dictionary(minimumCapacity: series.count)
+        var byIdentity: [MetricIdentity: [Int]] = Dictionary(minimumCapacity: series.count)
+        for idx in series.indices {
+            let metric = series[idx].key.metric
+            byMetric[MetricLookupKey(source: metric.source, name: metric.name), default: []].append(idx)
+            byIdentity[metric, default: []].append(idx)
+        }
+        return (byMetric, byIdentity)
+    }
+
+    private static func buildUnavailableIndex(_ unavailable: [MetricIdentity: UnavailableReason]) -> [MetricLookupKey: UnavailableReason] {
+        guard !unavailable.isEmpty else { return [:] }
+        var best: [MetricLookupKey: (resource: String, reason: UnavailableReason)] = Dictionary(minimumCapacity: unavailable.count)
+        for (id, reason) in unavailable {
+            let key = MetricLookupKey(source: id.source, name: id.name)
+            if let existing = best[key], existing.resource <= id.resource.rawValue { continue }
+            best[key] = (id.resource.rawValue, reason)
+        }
+        return best.mapValues(\.reason)
     }
 
     public static let empty = AppSnapshot()
     public func reading(for refs: [MetricRef]) -> ChartReading { ChartReading(series: refs.flatMap { reading(for: $0).series }) }
     public func reading(for ref: MetricRef) -> ChartReading { ChartReading(series: Self.resolve(matchingSeries(for: ref), aggregation: ref.aggregation, now: generatedAt)) }
-    public func matchingSeries(for ref: MetricRef) -> [ChartSeries] { Self.matching(series, for: ref, hostResource: hostResource, key: \.key) }
+
+    public func matchingSeries(for ref: MetricRef) -> [ChartSeries] {
+        let candidateIndices: [Int]?
+        switch ref.resource {
+        case .all:
+            candidateIndices = index.seriesByMetric[MetricLookupKey(source: ref.source, name: ref.name)]
+        case .thisHost:
+            candidateIndices = hostResource.flatMap { index.seriesByIdentity[MetricIdentity(source: ref.source, resource: $0, name: ref.name)] }
+        case .id(let id):
+            candidateIndices = index.seriesByIdentity[MetricIdentity(source: ref.source, resource: id, name: ref.name)]
+        }
+        guard let indices = candidateIndices, !indices.isEmpty else { return [] }
+        var matching: [ChartSeries] = []
+        matching.reserveCapacity(indices.count)
+        if let required = ref.attributes {
+            for idx in indices {
+                let candidate = series[idx]
+                if required.values.allSatisfy({ candidate.key.attributes[$0.key] == $0.value }) {
+                    matching.append(candidate)
+                }
+            }
+            return matching
+        }
+        var plain: [ChartSeries] = []
+        for idx in indices {
+            let candidate = series[idx]
+            matching.append(candidate)
+            if candidate.key.attributes.isEmpty { plain.append(candidate) }
+        }
+        return plain.isEmpty ? matching : plain
+    }
 
     static func matching<Element>(
         _ candidates: [Element], for ref: MetricRef, hostResource: ResourceID?, key: (Element) -> SeriesKey
@@ -60,24 +152,37 @@ public struct AppSnapshot: Hashable, Sendable {
 
     /// The local fan indices the collector last reported, in SMC order.
     public var fanIndices: [Int] {
-        Set(series.compactMap {
-            $0.key.metric.source == "local" && $0.key.metric.name == BuiltinMetrics.fanSpeed.name ? $0.key.attributes["fan"].flatMap(Int.init) : nil
-        }).sorted()
+        guard let indices = index.seriesByMetric[MetricLookupKey(source: "local", name: BuiltinMetrics.fanSpeed.name)] else { return [] }
+        return Set(indices.compactMap { series[$0].key.attributes["fan"].flatMap(Int.init) }).sorted()
     }
 
     /// Appends ` · <host>` when multiple resources report the same external source + metric name.
     func disambiguatedTitle(_ base: String, for ref: MetricRef) -> String {
         guard ref.source != "local", case .id(let resource) = ref.resource, !base.hasSuffix(" · \(resource.rawValue)") else { return base }
         var resources: Set<ResourceID> = [resource]
-        for id in series.map(\.key.metric) + Array(descriptors.keys) where id.source == ref.source && id.name == ref.name { resources.insert(id.resource) }
-        return resources.count > 1 ? "\(base) · \(resource.rawValue)" : base
+        if let indices = index.seriesByMetric[MetricLookupKey(source: ref.source, name: ref.name)] {
+            for idx in indices {
+                resources.insert(series[idx].key.metric.resource)
+                if resources.count > 1 { return "\(base) · \(resource.rawValue)" }
+            }
+        }
+        for id in descriptors.keys where id.source == ref.source && id.name == ref.name {
+            resources.insert(id.resource)
+            if resources.count > 1 { return "\(base) · \(resource.rawValue)" }
+        }
+        return base
     }
 
     /// Why a reference has no reading, when the source said so — as opposed to a series that has not arrived yet.
     public func unavailableReason(for ref: MetricRef) -> UnavailableReason? {
-        unavailable
-            .filter { id, _ in id.source == ref.source && id.name == ref.name && Self.resourceMatches(ref.resource, resource: id.resource, hostResource: hostResource) }
-            .min { $0.key.resource.rawValue < $1.key.resource.rawValue }?.value
+        switch ref.resource {
+        case .thisHost:
+            return hostResource.flatMap { unavailable[MetricIdentity(source: ref.source, resource: $0, name: ref.name)] }
+        case .id(let id):
+            return unavailable[MetricIdentity(source: ref.source, resource: id, name: ref.name)]
+        case .all:
+            return index.unavailableByMetric[MetricLookupKey(source: ref.source, name: ref.name)]
+        }
     }
 
     private static func resourceMatches(_ selector: ResourceSelector, resource: ResourceID, hostResource: ResourceID?) -> Bool {
@@ -134,29 +239,57 @@ enum SnapshotBuilder {
         from states: [SeriesKey: SeriesState], unavailable: [MetricIdentity: UnavailableReason],
         expectedIntervals: [SeriesKey: TimeInterval], displays: [MetricIdentity: MetricDisplay], at now: Date
     ) -> [ChartSeries] {
-        states.map { key, state in
+        let orderedKeys = states.keys.sorted(by: SeriesKey.canonicalOrder)
+        return series(orderedKeys: orderedKeys, from: states, unavailable: unavailable, expectedIntervals: expectedIntervals, displays: displays, at: now)
+    }
+
+    static func series(
+        orderedKeys: [SeriesKey], from states: [SeriesKey: SeriesState], unavailable: [MetricIdentity: UnavailableReason],
+        expectedIntervals: [SeriesKey: TimeInterval], displays: [MetricIdentity: MetricDisplay], at now: Date
+    ) -> [ChartSeries] {
+        orderedKeys.compactMap { key in
+            guard let state = states[key] else { return nil }
             let base = displays[key.metric] ?? DisplayDefaults.display(for: state.descriptor), points = state.points
+            let cadence = state.resolvedCadence(declared: expectedIntervals[key])
             return ChartSeries(
                 key: key, display: display(for: base, attributes: key.attributes), points: points, latest: points.last,
-                freshness: freshness(key: key, points: points, unavailable: unavailable, expectedIntervals: expectedIntervals, now: now),
+                freshness: freshness(key: key, lastSeen: points.last?.timestamp, cadence: cadence, unavailable: unavailable, now: now),
                 expectedInterval: expectedIntervals[key]
             )
-        }.sorted { SeriesKey.canonicalOrder($0.key, $1.key) }
+        }
+    }
+
+    static func freshness(
+        key: SeriesKey, lastSeen: Date?, cadence: Cadence, unavailable: [MetricIdentity: UnavailableReason], now: Date
+    ) -> Freshness {
+        unavailable[key.metric].map { .unavailable(reason: $0) }
+            ?? Freshness.evaluate(lastSeen: lastSeen, cadence: cadence, now: now)
     }
 
     static func freshness(
         key: SeriesKey, points: [ChartPoint], unavailable: [MetricIdentity: UnavailableReason],
         expectedIntervals: [SeriesKey: TimeInterval], now: Date
     ) -> Freshness {
-        unavailable[key.metric].map { .unavailable(reason: $0) }
-            ?? Freshness.evaluate(lastSeen: points.last?.timestamp, cadence: cadence(declared: expectedIntervals[key], points: points), now: now)
+        freshness(key: key, lastSeen: points.last?.timestamp, cadence: cadence(declared: expectedIntervals[key], points: points), unavailable: unavailable, now: now)
     }
 
-    private static func cadence(declared: TimeInterval?, points: [ChartPoint]) -> Cadence { Cadence.resolve(declared: declared, spacings: Cadence.spacings(points.map(\.timestamp))) }
-    static func nextStalenessDeadline(for snapshot: AppSnapshot) -> Date? { snapshot.series.compactMap(stalenessDeadline(for:)).min() }
-    private static func stalenessDeadline(for series: ChartSeries) -> Date? {
+    private static func cadence(declared: TimeInterval?, points: [ChartPoint]) -> Cadence {
+        Cadence.resolve(declared: declared, spacings: Cadence.spacings(points.map(\.timestamp)))
+    }
+
+    private static func cadence(for series: ChartSeries, in snapshot: AppSnapshot) -> Cadence {
+        if let declared = series.expectedInterval, declared.isFinite, declared > 0 { return .declared(declared) }
+        if let cached = snapshot.cachedCadence(for: series.key) { return cached }
+        return cadence(declared: nil, points: series.points)
+    }
+
+    static func nextStalenessDeadline(for snapshot: AppSnapshot) -> Date? {
+        snapshot.series.compactMap { stalenessDeadline(for: $0, in: snapshot) }.min()
+    }
+
+    private static func stalenessDeadline(for series: ChartSeries, in snapshot: AppSnapshot) -> Date? {
         guard series.freshness.isFresh, let lastSeen = series.latest?.timestamp else { return nil }
-        return Freshness.staleAfter(lastSeen: lastSeen, cadence: cadence(declared: series.expectedInterval, points: series.points))
+        return Freshness.staleAfter(lastSeen: lastSeen, cadence: cadence(for: series, in: snapshot))
     }
 
     static func needsRefresh(_ snapshot: AppSnapshot, at now: Date) -> Bool {
@@ -164,7 +297,7 @@ enum SnapshotBuilder {
             if case .aged = series.freshness { return true }
             guard let lastSeen = series.latest?.timestamp else { return false }
             if now.timeIntervalSince(lastSeen) < -1 { return true }
-            return stalenessDeadline(for: series).map { now > $0 } ?? false
+            return stalenessDeadline(for: series, in: snapshot).map { now > $0 } ?? false
         }
     }
 

@@ -3,6 +3,32 @@ import Stat3Charts
 import Stat3Model
 import Stat3Sources
 
+enum PopupAction {
+    case updateLayout(SurfaceLayout)
+    case requestEdit
+    case requestSettings
+    case requestPause
+    case openProcessMonitor
+    case openNetworkSettings
+    case updateToolRow(ToolRow)
+    case updateHistoryWindow(PopupModule, HistoryWindow)
+    case updatePanelRows(module: PopupModule, order: [String], hidden: [String])
+    case moveSlotToSurface(UUID, SurfaceKind)
+    case changeDropTarget(SurfaceKind?)
+    case visibilityDidChange
+}
+
+@MainActor
+struct PopupDataSource {
+    var moduleSettings: (PopupModule) -> ModulePanelSettings = { .default(for: $0) }
+    var combineProcesses: () -> Bool = { false }
+    var toolRow: () -> ToolRow = { .factory }
+    var historyWindowAvailability: (HistoryWindow) -> Bool = { _ in true }
+    var history: (([MetricRef], HistoryWindow) async -> ChartReading)?
+    var processes: (() async -> [ProcessSample]?)?
+    var surfaceAtPoint: (NSPoint) -> SurfaceKind? = { _ in nil }
+}
+
 @MainActor
 final class PopupController {
     let panel: PopupPanel, panels = PopupPanels()
@@ -19,13 +45,8 @@ final class PopupController {
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var processPrewarmTask: Task<Void, Never>? { panels.processPrewarmTask }
 
-    var moduleSettingsProvider: ((PopupModule) -> ModulePanelSettings)?, combineProcessesProvider: (() -> Bool)?
-    var onHistoryWindowChange: ((PopupModule, HistoryWindow) -> Void)?, historyWindowAvailability: ((HistoryWindow) -> Bool)?
-    var historyProvider: (([MetricRef], HistoryWindow) async -> ChartReading)?, processProvider: (() async -> [ProcessSample]?)?
-    var onOpenProcess, onOpenNetworkSettings, onEditRequested, onSettingsRequested, onPauseRequested, onVisibilityChange: (() -> Void)?
-    var toolRowProvider: (() -> ToolRow)?, onToolRowChange: ((ToolRow) -> Void)?
-    var onPanelRowsChange: ((PopupModule, [String], [String]) -> Void)?, onLayoutChange: ((SurfaceLayout) -> Void)?
-    var surfaceAtPoint: ((NSPoint) -> SurfaceKind?)?, onMoveSlotToSurface: ((UUID, SurfaceKind) -> Void)?, onDropTargetChanged: ((SurfaceKind?) -> Void)?
+    var dataSource = PopupDataSource()
+    var onAction: ((PopupAction) -> Void)?
 
     init() {
         panel = PopupPanel.makeFloating(size: NSSize(width: DS.Metrics.popupWidth, height: 200), allowsKey: true, hidesOnDeactivate: false, becomesKeyOnlyIfNeeded: false)
@@ -67,7 +88,7 @@ final class PopupController {
         WindowPresentation.present(panel, makeKey: true, activateApp: true)
         if keyMonitor == nil { keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.handleKey(e) == true ? nil : e } }
         panels.prewarmProcesses()
-        onVisibilityChange?()
+        onAction?(.visibilityDidChange)
     }
     func beginEditing(layout: SurfaceLayout, snapshot: AppSnapshot, button: NSStatusBarButton?) {
         guard safeModeReason == nil else { return }
@@ -118,7 +139,7 @@ final class PopupController {
             let info = PopupDrilldownView.metricContext(for: metricCard, snapshot: snapshot)
             drill.setTitle(info.title)
             historyView.title = info.title
-            if historyProvider != nil {
+            if dataSource.history != nil {
                 historyView.unavailableReasonText = info.unavailable
                 refreshDrilldownHistory(for: info.refs, window: drilldownHistoryWindow)
             } else { drill.applyMetricReading(info.live, unavailable: info.unavailable) }
@@ -182,7 +203,7 @@ final class PopupController {
         (rows.map(\.view) + [content, drilldown].compactMap { $0 }).forEach { $0.removeFromSuperview() }
         (rows, content, drilldown) = ([], nil, nil)
     }
-    private var currentDiskSettings: ModulePanelSettings { moduleSettingsProvider?(.disk) ?? .default(for: .disk) }
+    private var currentDiskSettings: ModulePanelSettings { dataSource.moduleSettings(.disk) }
     private func layoutCard(at index: Int) -> Card? { currentLayout?.cards.indices.contains(index) == true ? currentLayout?.cards[index] : nil }
 
     private func build() {
@@ -193,26 +214,26 @@ final class PopupController {
         clearViews()
         if !isEditing, safeModeReason == nil, installActiveDrilldown() { return }
         rows = safeModeReason == nil ? layout.cards.enumerated().map { PopupCardEntry(view: CardView(card: $1), cardIndex: $0) } : []
-        let view = PopupContentView(rows: rows, isEditing: isEditing, toolRow: toolRowProvider?() ?? .factory, diskSettings: currentDiskSettings)
+        let view = PopupContentView(rows: rows, isEditing: isEditing, toolRow: dataSource.toolRow(), diskSettings: currentDiskSettings)
         view.update(lastSnapshot)
         view.setPaused(isPaused)
         view.sourceStopped = sourceStopped
         view.setSafeMode(safeModeReason)
         (view.onMove, view.onRemove) = ({ [weak self] f, t in self?.applyEdit { $0.movingCard(from: f, to: t) } }, { [weak self] i in self?.applyEdit { $0.removingCard(at: i) } })
-        (view.onDropControl, view.onDropTargetChanged) = ({ [weak self] in self?.dropControl($0, at: $1) }, { [weak self] in self?.onDropTargetChanged?($0) })
+        (view.onDropControl, view.onDropTargetChanged) = ({ [weak self] in self?.dropControl($0, at: $1) }, { [weak self] in self?.onAction?(.changeDropTarget($0)) })
         (view.onDone, view.onAction) = ({ [weak self] in self?.endEditing() }, { [weak self] action in
             switch action {
-            case .pause: self?.onPauseRequested?()
-            case .edit: self?.onEditRequested?()
-            case .settings: self?.onSettingsRequested?()
+            case .pause: self?.onAction?(.requestPause)
+            case .edit: self?.onAction?(.requestEdit)
+            case .settings: self?.onAction?(.requestSettings)
             case .quit: NSApp.terminate(nil)
             case .undo: self?.undoEdit()
             case .reset: self?.resetLayout()
             }
         })
         (view.onClickCard, view.onHoverCard, view.selectedCard) = ({ [weak self] in self?.clickCard($0) }, { [weak self] in self?.hoverCard($0) }, selectedCardIndex)
-        view.dropTargetAt = { [weak self] i, pt in self?.layoutCard(at: i).flatMap { card in self?.surfaceAtPoint?(pt).flatMap { SurfaceTransfer.destinations(for: card).contains($0) ? $0 : nil } } }
-        view.onMoveToSurface = { [weak self] i, s in if let c = self?.layoutCard(at: i) { self?.onMoveSlotToSurface?(c.id, s) } }
+        view.dropTargetAt = { [weak self] i, pt in self?.layoutCard(at: i).flatMap { card in self?.dataSource.surfaceAtPoint(pt).flatMap { SurfaceTransfer.destinations(for: card).contains($0) ? $0 : nil } } }
+        view.onMoveToSurface = { [weak self] i, s in if let c = self?.layoutCard(at: i) { self?.onAction?(.moveSlotToSurface(c.id, s)) } }
         view.onSelectCard = { [weak self] i in if let self, self.isEditing, let t = self.cardTarget(at: i) { self.panels.openEditing(module: t.module, anchor: t.screenFrame, snapshot: self.lastSnapshot) } }
         content = view
         install(view, contentSize: view.contentSize, force: true)
@@ -230,7 +251,7 @@ final class PopupController {
             (drill, metricRefs) = (PopupDrilldownView(title: L10n.shared.text(module.titleKey), panel: modulePanel), nil)
         } else if let metricCard = drilledMetricCard {
             let built = PopupDrilldownView.makeMetric(card: metricCard, snapshot: lastSnapshot, window: drilldownHistoryWindow,
-                                                      rangeAvailability: { [weak self] in self?.historyWindowAvailability?($0) ?? true }) { [weak self] refs, w in
+                                                      rangeAvailability: { [weak self] in self?.dataSource.historyWindowAvailability($0) ?? true }) { [weak self] refs, w in
                 self?.drilldownHistoryWindow = w
                 self?.refreshDrilldownHistory(for: refs, window: w, force: true)
             }
@@ -243,9 +264,9 @@ final class PopupController {
         return true
     }
     private func refreshDrilldownHistory(for refs: [MetricRef], window: HistoryWindow, force: Bool = false) {
-        guard let historyView = drilldown?.historyView, historyProvider != nil else { return }
+        guard let historyView = drilldown?.historyView, let history = dataSource.history else { return }
         drilldownHistory.request(
-            refs: refs, window: window, force: force, now: now(), provider: historyProvider,
+            refs: refs, window: window, force: force, now: now(), provider: history,
             fallback: { [weak self] in self?.lastSnapshot ?? .empty },
             onThrottled: { [weak self] in
                 guard let self, let drill = self.drilldown, drill.historyView === historyView else { return }
@@ -273,7 +294,7 @@ final class PopupController {
 
     // MARK: - Control library & editing
     private func syncLibrarySnapshot(_ snapshot: AppSnapshot) {
-        library?.update(snapshot: snapshot, diskSettings: moduleSettingsProvider?(.disk))
+        library?.update(snapshot: snapshot, diskSettings: dataSource.moduleSettings(.disk))
     }
     private func showLibrary() {
         let window = library ?? ControlLibraryWindow()
@@ -287,10 +308,10 @@ final class PopupController {
     private func refreshLibraryItems(resetFilter: Bool = false) {
         guard libraryVisible, let library, let layout = currentLayout else { return }
         let items = libraryScopeModule.map { module -> [ControlLibraryItem] in
-            let s = moduleSettingsProvider?(module) ?? .default(for: module)
+            let s = dataSource.moduleSettings(module)
             let rows = PopupPanels.panelModel(for: module, settings: s, snapshot: lastSnapshot, arranging: true).rows
             return ControlLibraryItem.catalog(rows: rows, order: s.rowOrder, hidden: s.hiddenRows)
-        } ?? ControlLibraryItem.catalog(cards: layout.cards, toolRow: toolRowProvider?() ?? .factory, snapshot: lastSnapshot)
+        } ?? ControlLibraryItem.catalog(cards: layout.cards, toolRow: dataSource.toolRow(), snapshot: lastSnapshot)
         library.update(items: items, resetFilter: resetFilter)
     }
     func editingScopeChanged(_ module: PopupModule?) {
@@ -302,7 +323,7 @@ final class PopupController {
         if let content { (content.selectedCard, content.openPanelCardIndex) = (nil, nil) }
     }
     func panelRowsChanged(module: PopupModule, order: [String], hidden: [String]) {
-        onPanelRowsChange?(module, order, hidden)
+        onAction?(.updatePanelRows(module: module, order: order, hidden: hidden))
         refreshLibraryItems()
     }
     func addFromLibrary(_ item: ControlLibraryItem) { applyLibraryControl(ControlLibraryDragPayload(item: item), at: nil) }
@@ -314,16 +335,16 @@ final class PopupController {
                   !(currentLayout?.cards.contains { ControlLibraryItem.cardMatchesPreset($0, preset) } ?? false) else { return }
             applyEdit { layout in insertion.map { layout.insertingCard(preset.card(), at: $0) } ?? layout.addingCard(preset.card()) }
         case .tool:
-            var row = (toolRowProvider?() ?? .factory).normalized()
+            var row = dataSource.toolRow().normalized()
             guard let slot = ToolSlot(rawValue: payload.id), row.hidden.remove(slot) != nil else { return }
-            onToolRowChange?(row)
+            onAction?(.updateToolRow(row))
             rebuildAndPosition()
         case .row: panels.secondaryView?.insertLibraryRow(payload.id, at: nil)
         }
     }
     private func commitLayout(_ updated: SurfaceLayout) {
         currentLayout = updated
-        onLayoutChange?(updated)
+        onAction?(.updateLayout(updated))
         rebuildAndPosition(layout: updated)
     }
     func applyEdit(_ transform: (SurfaceLayout) -> SurfaceLayout) {
@@ -462,6 +483,6 @@ final class PopupController {
     private func didClose() {
         isClosing = true
         teardownSession()
-        onVisibilityChange?()
+        onAction?(.visibilityDidChange)
     }
 }

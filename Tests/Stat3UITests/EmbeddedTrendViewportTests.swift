@@ -347,7 +347,7 @@ final class EmbeddedTrendViewportTests: XCTestCase {
 
         let controller = U.popupController(mode: .dualColumn, layout: U.popupLayout(modules: [.network]), snapshot: snap)
         defer { controller.close() }
-        controller.onOpenNetworkSettings = { keyboardOpened += 1 }
+        controller.onAction = { if case .openNetworkSettings = $0 { keyboardOpened += 1 } }
         controller.clickCard(0)
         let secondary = try XCTUnwrap(controller.panels.secondaryView)
         controller.panels.focusFirstRow()

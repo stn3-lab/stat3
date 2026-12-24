@@ -63,7 +63,7 @@ extension SettingsPageView {
         ], note: "settings.popup.navigation.note")
         addSection("settings.group.structure", rows: [
             SettingsRowButton.navigationRow(title: L10n.shared.text("settings.popup.edit"), symbol: "rectangle.3.group") { [weak self] in
-                self?.controller?.onEditPopup?()
+                self?.controller?.onAction?(.editPopup)
             },
         ])
         bindLiveUpdater { [weak self] in

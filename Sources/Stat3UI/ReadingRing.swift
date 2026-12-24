@@ -99,14 +99,42 @@ struct ReadingRing: RandomAccessCollection {
     }
 }
 
-/// One in-memory series: its ring plus the descriptor that gives its points meaning.
+/// One in-memory series: its ring, descriptor, and cached inferred cadence for undeclared sources.
 struct SeriesState {
     var ring: ReadingRing, descriptor: MetricDescriptor
+    private(set) var cachedObservedCadence: Cadence?
     var points: [ChartPoint] { ring.points }
     var latest: ChartPoint? { ring.latest }
     var needsOrderedPointsCache: Bool { ring.isWrapped && ring.orderedPoints == nil }
-    mutating func append(_ point: ChartPoint) { ring.append(point) }
+
+    init(ring: ReadingRing, descriptor: MetricDescriptor) {
+        (self.ring, self.descriptor) = (ring, descriptor)
+    }
+
+    mutating func append(_ point: ChartPoint) {
+        ring.append(point)
+        cachedObservedCadence = nil
+    }
+
     @discardableResult mutating func cachedPoints() -> [ChartPoint] { ring.cachedPoints() }
+
+    /// Returns the declared cadence immediately, or computes and caches the observed cadence once per append.
+    @discardableResult
+    mutating func resolveCadence(declared: TimeInterval?) -> Cadence {
+        if let declared, declared.isFinite, declared > 0 { return .declared(declared) }
+        if let cachedObservedCadence { return cachedObservedCadence }
+        let ordered = cachedPoints()
+        let resolved = Cadence.resolve(declared: nil, spacings: Cadence.spacings(ordered.map(\.timestamp)))
+        cachedObservedCadence = resolved
+        return resolved
+    }
+
+    /// Non-mutating cadence read that hits `cachedObservedCadence` when warmed by the coordinator.
+    func resolvedCadence(declared: TimeInterval?) -> Cadence {
+        if let declared, declared.isFinite, declared > 0 { return .declared(declared) }
+        if let cachedObservedCadence { return cachedObservedCadence }
+        return Cadence.resolve(declared: nil, spacings: Cadence.spacings(points.map(\.timestamp)))
+    }
 }
 
 extension SeriesKey {

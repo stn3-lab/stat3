@@ -276,14 +276,14 @@ final class PopupPanels {
         return PanelCatalog.model(for: module, settings: resolved, fanIndices: snapshot.fanIndices, sensorModel: Sysctl.modelIdentifier())
     }
     func makeModulePanel(for module: PopupModule, snapshot: AppSnapshot, arranging: Bool = false, onSizeChange: @escaping () -> Void) -> (view: ModulePanelView, settings: ModulePanelSettings) {
-        let settings = owner?.moduleSettingsProvider?(module) ?? .default(for: module), combine = owner?.combineProcessesProvider?() ?? false
+        let settings = owner?.dataSource.moduleSettings(module) ?? .default(for: module), combine = owner?.dataSource.combineProcesses() ?? false
         let model = Self.panelModel(for: module, settings: settings, snapshot: snapshot, arranging: arranging)
         let view = ModulePanelView(model: model, snapshot: snapshot, processFormat: settings.processFormat(for: module),
                                    settings: settings, combineProcesses: combine, showsTrendViewport: true, historyWindow: settings.historyWindow)
         if view.hasProcessRows, let cached = freshProcesses() { view.processes = combine ? ProcessSample.combined(cached) : cached }
-        (view.onOpenProcess, view.onOpenNetworkSettings, view.onSizeChange) = ({ [weak self] in self?.owner?.onOpenProcess?() }, { [weak self] in self?.owner?.onOpenNetworkSettings?() }, onSizeChange)
-        view.configureTrend(provider: owner?.historyProvider, availability: owner?.historyWindowAvailability, window: settings.historyWindow) { [weak self] in
-            self?.owner?.onHistoryWindowChange?(module, $0)
+        (view.onOpenProcess, view.onOpenNetworkSettings, view.onSizeChange) = ({ [weak self] in self?.owner?.onAction?(.openProcessMonitor) }, { [weak self] in self?.owner?.onAction?(.openNetworkSettings) }, onSizeChange)
+        view.configureTrend(provider: owner?.dataSource.history, availability: owner?.dataSource.historyWindowAvailability, window: settings.historyWindow) { [weak self] in
+            self?.owner?.onAction?(.updateHistoryWindow(module, $0))
         }
         return (view, settings)
     }
@@ -329,7 +329,7 @@ final class PopupPanels {
     // MARK: - Process cache, prewarm & refresh
     private var liveProcessProvider: (() async -> [ProcessSample]?)? {
         guard let owner, !owner.isPaused, owner.safeModeReason == nil else { return nil }
-        return owner.processProvider
+        return owner.dataSource.processes
     }
     func freshProcesses() -> [ProcessSample]? {
         guard let samples = latestProcesses, let at = latestProcessesAt, (0...Self.processCacheTTL).contains(now() - at) else { return nil }

@@ -137,8 +137,7 @@ enum UITestSupport {
         (c.historyPolicy, c.snapshot, c.currentConfiguration, c.declarationRejected) = (RetentionPolicy(), .empty, Configuration(layouts: []), [])
         (c.menuBarAvailableWidth, c.menuBarAreaEstimated, c.loginItemService, c.declarationsDirectory) = (nil, false, NoopLoginItemService(), nil)
         (c.historyDatabasePath, c.historyDatabaseSize, c.historyClearFailed, c.backupStatus, c.localAIPresetStatus) = (nil, nil, false, nil, nil)
-        (c.pasteboard, c.copyText, c.onApplyBackup, c.onResetConfiguration, c.onClearHistory) = (.general, nil, nil, nil, nil)
-        (c.onInstallLocalAIPreset, c.onEditPopup, c.onLayoutChange, c.onPageChange, c.onWillShow, c.onVisibilityChange) = (nil, nil, nil, nil, nil, nil)
+        (c.pasteboard, c.copyText, c.onAction) = (.general, nil, nil)
         if let p = c.pageView { (p.showsDiagnostics, p.showsOTLPGuide, p.catalogSearch, p.showAllCatalogs, p.edgeDemoBeat) = (false, false, [:], [], .hover) }
     }
 

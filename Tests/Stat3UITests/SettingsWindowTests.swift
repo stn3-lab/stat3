@@ -235,7 +235,7 @@ final class SettingsWindowTests: XCTestCase {
             let cpu = U.card(BuiltinMetrics.cpuUtilization), memory = U.card(BuiltinMetrics.memoryUtilization)
             var written: SurfaceLayout?
             let h = try H(page: .menuBar, fresh: true) {
-                $0.onLayoutChange = { written = $0 }
+                $0.onAction = { if case .updateLayout(let layout) = $0 { written = layout } }
                 $0.update(snapshot: .empty, layout: U.menuBarLayout([cpu]))
             }
             let cpuTitle = L10n.shared.text(try XCTUnwrap(BuiltinMetrics.display(for: BuiltinMetrics.cpuUtilization.name)).title)
@@ -608,7 +608,13 @@ final class SettingsWindowTests: XCTestCase {
             let directory = try U.tempDirectory(prefix: "stat3-backup-order", in: self)
             var events: [String] = [], writtenPages: [String?] = []
             let h = try H(page: .general, fresh: true, configure: {
-                ($0.onApplyBackup, $0.onResetConfiguration) = ({ _ in events.append("applyBackup") }, { events.append("resetConfiguration") })
+                $0.onAction = { action in
+                    switch action {
+                    case .applyBackup: events.append("applyBackup")
+                    case .resetConfiguration: events.append("resetConfiguration")
+                    default: break
+                    }
+                }
             }, onChange: {
                 events.append("onChange")
                 writtenPages.append($0.settingsPage)
@@ -754,7 +760,8 @@ final class SettingsWindowTests: XCTestCase {
         let baseConfig = U.config(with: [SurfaceLayout(surface: .dock, cards: [.singleChart(ChartBinding(chart: .ring, metrics: [cpu], title: .localized("dock.cpu")))])])
         var writtenLayout: SurfaceLayout?
         let h = try H(settings: U.settings { $0.dockIconStyle = .ring }, page: .dock, fresh: true, trackChanges: true) {
-            ($0.currentConfiguration, $0.onLayoutChange) = (baseConfig, { writtenLayout = $0 })
+            $0.currentConfiguration = baseConfig
+            $0.onAction = { if case .updateLayout(let layout) = $0 { writtenLayout = layout } }
         }
         let styleControl = try h.segmented("settings.dock.style")
         func assertDockLayout(_ expectedMetrics: [MetricRef], chart expectedChart: ChartKind, line: UInt = #line) throws {
@@ -783,7 +790,8 @@ final class SettingsWindowTests: XCTestCase {
         }
         writtenLayout = nil
         let secondaryHarness = try H(settings: U.settings { $0.dockIconStyle = .dual }, page: .dock, fresh: true) {
-            ($0.currentConfiguration, $0.onLayoutChange) = (baseConfig, { writtenLayout = $0 })
+            $0.currentConfiguration = baseConfig
+            $0.onAction = { if case .updateLayout(let layout) = $0 { writtenLayout = layout } }
         }
         U.selectPopup(try XCTUnwrap(secondaryHarness.pageView().dockSecondaryMetricPopup), at: 1)
         try assertDockLayout([cpu, mem], chart: .value)
@@ -828,7 +836,7 @@ final class SettingsWindowTests: XCTestCase {
                                  onPageChange: ((Page) -> Void)? = nil) throws -> (session: ConfigurationSession, presenter: SurfacePresenter, controller: SettingsWindowController, window: NSWindow) {
         let (session, presenter) = try U.presenter(prefix: prefix, in: self)
         let controller = SettingsWindowController(settings: settings, initialPage: page, onChange: { _ in })
-        controller.onPageChange = onPageChange
+        controller.onAction = { if case .selectPage(let page) = $0 { onPageChange?(page) } }
         presenter.adopt(controller)
         return (session, presenter, controller, try XCTUnwrap(controller.window))
     }

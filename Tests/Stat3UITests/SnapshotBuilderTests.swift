@@ -137,4 +137,101 @@ final class SnapshotBuilderTests: XCTestCase {
             XCTAssertEqual(try buildPoints(state).map(\.value), expected)
         }
     }
+
+    func testSeriesStateCachesInferredCadenceAndInvalidatesOnAppend() throws {
+        let now = UITestSupport.referenceDate
+        let descriptor = try MetricDescriptor(
+            identity: MetricIdentity(source: "otlp", resource: "worker-1", name: "ai.tokens.rate"),
+            instrument: .gauge, unit: .one, shape: .scalar, semantics: .rate
+        )
+        let key = SeriesKey(metric: descriptor.identity)
+        var state = SeriesState(ring: ReadingRing(capacity: 16), descriptor: descriptor)
+        for step in 0..<5 { state.append(ChartPoint(timestamp: now.addingTimeInterval(Double(step) * 3), value: Double(step))) }
+
+        XCTAssertNil(state.cachedObservedCadence)
+        // Declared cadence bypasses observed cache computation.
+        XCTAssertEqual(state.resolveCadence(declared: 2), .declared(2))
+        XCTAssertNil(state.cachedObservedCadence)
+
+        // Undeclared series caches inferred cadence once and reuses it in snapshot staleness checks.
+        let inferred = state.resolveCadence(declared: nil)
+        XCTAssertEqual(inferred, .observed(3))
+        XCTAssertEqual(state.cachedObservedCadence, .observed(3))
+
+        let built = SnapshotBuilder.series(
+            orderedKeys: [key], from: [key: state], unavailable: [:], expectedIntervals: [:], displays: [:],
+            at: now.addingTimeInterval(13)
+        )
+        let snapshot = AppSnapshot(series: built, generatedAt: now.addingTimeInterval(13)).withCachedCadences([key: inferred])
+        XCTAssertEqual(
+            SnapshotBuilder.nextStalenessDeadline(for: snapshot),
+            Freshness.staleAfter(lastSeen: now.addingTimeInterval(12), cadence: .observed(3))
+        )
+
+        // Appending a new point invalidates the cached observed cadence so the next resolution reflects new spacing.
+        state.append(ChartPoint(timestamp: now.addingTimeInterval(13), value: 5))
+        XCTAssertNil(state.cachedObservedCadence)
+        let updated = state.resolveCadence(declared: nil)
+        XCTAssertEqual(state.cachedObservedCadence, updated)
+    }
+
+    func testPendingWriteBufferSingleStorageOrderPerSeriesQueryAndTrimCap() throws {
+        let base = UITestSupport.referenceDate
+        let cpuDesc = try BuiltinMetrics.cpuUtilization.descriptor(source: "local", resource: "local")
+        let gpuDesc = try BuiltinMetrics.gpuUtilization.descriptor(source: "local", resource: "local")
+        let memDesc = try BuiltinMetrics.memoryUtilization.descriptor(source: "local", resource: "local")
+        let cpuKey = SeriesKey(metric: cpuDesc.identity), gpuKey = SeriesKey(metric: gpuDesc.identity), memKey = SeriesKey(metric: memDesc.identity)
+
+        var buffer = PendingWriteBuffer()
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertEqual(buffer.sampleCount, 0)
+
+        let batch1: [Sample] = [
+            try Sample(series: cpuKey, timestamp: base.addingTimeInterval(1), value: .scalar(0.1)),
+            try Sample(series: gpuKey, timestamp: base.addingTimeInterval(1), value: .scalar(0.2)),
+            try Sample(series: cpuKey, timestamp: base.addingTimeInterval(2), value: .scalar(0.3)),
+        ]
+        let batch2: [Sample] = [
+            try Sample(series: memKey, timestamp: base.addingTimeInterval(3), value: .scalar(0.4)),
+            try Sample(series: gpuKey, timestamp: base.addingTimeInterval(4), value: .scalar(0.5)),
+            try Sample(series: cpuKey, timestamp: base.addingTimeInterval(5), value: .scalar(0.6)),
+        ]
+        buffer.append(descriptors: [cpuDesc, gpuDesc], samples: batch1, expectedIntervals: [cpuKey: 1, gpuKey: 2], at: base.addingTimeInterval(2))
+        buffer.append(descriptors: [memDesc], samples: batch2, expectedIntervals: [memKey: 5], at: base.addingTimeInterval(5))
+
+        // Exact insertion order preserved across batches.
+        XCTAssertEqual(buffer.sampleCount, 6)
+        XCTAssertEqual(buffer.samples.map(\.series), [cpuKey, gpuKey, cpuKey, memKey, gpuKey, cpuKey])
+        XCTAssertEqual(Set(buffer.seriesKeys), Set([cpuKey, gpuKey, memKey]))
+        XCTAssertEqual(buffer.oldestBufferedAt, base.addingTimeInterval(2))
+
+        // Per-series windowed queries return exact points in insertion order.
+        XCTAssertEqual(buffer.points(for: cpuKey, from: base, to: base.addingTimeInterval(10)).map(\.value), [0.1, 0.3, 0.6])
+        XCTAssertEqual(buffer.points(for: cpuKey, from: base.addingTimeInterval(2), to: base.addingTimeInterval(4)).map(\.value), [0.3])
+        XCTAssertEqual(buffer.points(for: gpuKey, from: base, to: base.addingTimeInterval(10)).map(\.value), [0.2, 0.5])
+        XCTAssertTrue(buffer.points(for: gpuKey, from: base.addingTimeInterval(10), to: base.addingTimeInterval(1)).isEmpty)
+
+        // Trim to cap drops oldest 3 samples, keeping [mem(3), gpu(4), cpu(5)] and pruning dropped metadata cleanly.
+        buffer.trim(to: 3)
+        XCTAssertEqual(buffer.sampleCount, 3)
+        XCTAssertEqual(buffer.samples.map(\.series), [memKey, gpuKey, cpuKey])
+        XCTAssertEqual(buffer.points(for: cpuKey, from: base, to: base.addingTimeInterval(10)).map(\.value), [0.6])
+        XCTAssertEqual(buffer.points(for: gpuKey, from: base, to: base.addingTimeInterval(10)).map(\.value), [0.5])
+        XCTAssertEqual(buffer.points(for: memKey, from: base, to: base.addingTimeInterval(10)).map(\.value), [0.4])
+
+        // Trim to 1 leaves only cpu(5) and prunes descriptors + expectedIntervals for evicted series.
+        buffer.trim(to: 1)
+        XCTAssertEqual(buffer.sampleCount, 1)
+        XCTAssertEqual(Set(buffer.seriesKeys), Set([cpuKey]))
+        XCTAssertEqual(Set(buffer.descriptors.keys), Set([cpuDesc.identity]))
+        XCTAssertEqual(Set(buffer.expectedIntervals.keys), Set([cpuKey]))
+        XCTAssertEqual(buffer.points(for: cpuKey, from: base, to: base.addingTimeInterval(10)).map(\.value), [0.6])
+        XCTAssertTrue(buffer.points(for: gpuKey, from: base, to: base.addingTimeInterval(10)).isEmpty)
+
+        buffer.clear()
+        XCTAssertTrue(buffer.isEmpty)
+        XCTAssertEqual(buffer.sampleCount, 0)
+        XCTAssertTrue(buffer.seriesKeys.isEmpty)
+        XCTAssertNil(buffer.oldestBufferedAt)
+    }
 }

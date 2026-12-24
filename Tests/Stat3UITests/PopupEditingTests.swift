@@ -61,7 +61,8 @@ final class PopupEditingTests: XCTestCase {
     func testMidDragTeardownClearsDropHighlightAndProxyOnRebuildAndClose() throws {
         let controller = PopupController(), layout = U.popupLayout(modules: [.cpu, .memory])
         var dropTargets: [SurfaceKind?] = []
-        (controller.surfaceAtPoint, controller.onDropTargetChanged) = ({ _ in .menuBar }, { dropTargets.append($0) })
+        controller.dataSource.surfaceAtPoint = { _ in .menuBar }
+        controller.onAction = { if case .changeDropTarget(let target) = $0 { dropTargets.append(target) } }
         controller.beginEditing(layout: layout, snapshot: .empty, button: nil)
         defer { controller.close() }
 
@@ -162,7 +163,7 @@ final class PopupEditingTests: XCTestCase {
 
         let controller = PopupController(), factory = try XCTUnwrap(Configuration.factory.layout(for: .popup))
         var saved: [SurfaceLayout] = []
-        controller.onLayoutChange = { saved.append($0) }
+        controller.onAction = { if case .updateLayout(let layout) = $0 { saved.append(layout) } }
         controller.beginEditing(layout: factory, snapshot: .empty, button: nil)
         controller.close()
         XCTAssertTrue(saved.isEmpty && !controller.isVisible)
@@ -219,7 +220,7 @@ final class PopupEditingTests: XCTestCase {
                       && controller.panels.hasSecondary && !controller.panels.isArranging && controller.libraryScopeModule == nil
                       && (controller.library?.library.items.contains { $0.group == .cards } == true))
 
-        controller.moduleSettingsProvider = { $0 == .cpu ? ModulePanelSettings(processCount: 0) : .default(for: $0) }
+        controller.dataSource.moduleSettings = { $0 == .cpu ? ModulePanelSettings(processCount: 0) : .default(for: $0) }
         controller.beginEditing(layout: U.popupLayout(modules: [.cpu, .sensors]), snapshot: .empty, button: nil)
         controller.content?.onSelectCard?(0)
         XCTAssertEqual(try XCTUnwrap(controller.library?.library.items).map(\.id), ["row:cpu.cores", "row:cpu.load", "row:cpu.uptime"])

@@ -358,7 +358,7 @@ final class DockLayoutTests: XCTestCase {
         let (controller, _) = try U.settingsWindow(page: .dock) {
             $0.currentConfiguration = Configuration(layouts: [Configuration.factory.layout(for: .dock)!])
             $0.snapshot = AppSnapshot(descriptors: [scalar.identity: scalar, multi.identity: multi], declarations: [declaration])
-            $0.onLayoutChange = { if $0.surface == .dock { updatedDockLayout = $0 } }
+            $0.onAction = { if case .updateLayout(let layout) = $0, layout.surface == .dock { updatedDockLayout = layout } }
         }
         let pageView = try XCTUnwrap(controller.pageView), popup = try XCTUnwrap(pageView.dockMetricPopup), expectedRef = U.otlpRef("ai.tokens.rate")
         XCTAssertTrue(popup.itemTitles.contains("Tokens/s") && !popup.itemTitles.contains("Queue Buckets"))
