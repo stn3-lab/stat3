@@ -161,6 +161,9 @@ public struct SourceGuardsCheck: HarnessCheck {
         if paths.isEmpty || !Set(SourceGuardsCheck.namedFiles).isDisjoint(with: selected) {
             findings += namedFileAsserts(in: repository, fullRun: paths.isEmpty)
         }
+        if paths.isEmpty || paths.contains(where: { $0.isUnder(SourceGuardsCheck.localizationResourcesDirectory) }) {
+            findings += localizationParityAsserts(in: repository)
+        }
         findings += packagingAsserts(in: repository)
         return findings
     }
@@ -611,6 +614,64 @@ public struct SourceGuardsCheck: HarnessCheck {
             }
         }
 
+        return findings
+    }
+
+    private func localizationParityAsserts(in repository: Repository) -> [Finding] {
+        let dir = SourceGuardsCheck.localizationResourcesDirectory
+        let localePaths = repository.paths(withExtension: "json", under: dir).sorted()
+        guard !localePaths.isEmpty else { return [] }
+
+        var findings: [Finding] = []
+        let enPath = "\(dir)/en.json"
+        let zhPath = "\(dir)/zh-Hans.json"
+        for required in [enPath, zhPath] where !localePaths.contains(required) {
+            findings.append(Finding(
+                path: required,
+                message: "required localization resource is missing",
+                fix: "keep both `\(enPath)` and `\(zhPath)` in step with identical keys"
+            ))
+        }
+
+        var tables: [String: Set<String>] = [:]
+        for path in localePaths {
+            guard let text = repository.text(path),
+                  let data = text.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+                findings.append(Finding(
+                    path: path,
+                    message: "localization resource is not a valid JSON string dictionary",
+                    fix: "store a flat `{\"key\": \"value\"}` JSON object in `\(path)`"
+                ))
+                continue
+            }
+            tables[path] = Set(object.keys)
+        }
+
+        guard let enKeys = tables[enPath] else { return findings }
+        for path in localePaths where path != enPath {
+            guard let keys = tables[path] else { continue }
+            let missing = enKeys.subtracting(keys).sorted()
+            let extra = keys.subtracting(enKeys).sorted()
+            if !missing.isEmpty {
+                let sample = missing.prefix(5).joined(separator: ", ")
+                let suffix = missing.count > 5 ? " (+\(missing.count - 5) more)" : ""
+                findings.append(Finding(
+                    path: path,
+                    message: "localization table is missing \(missing.count) key(s) present in `en.json`: \(sample)\(suffix)",
+                    fix: "add the missing key(s) to `\(path)` so `en.json` and `\(path)` stay in key parity"
+                ))
+            }
+            if !extra.isEmpty {
+                let sample = extra.prefix(5).joined(separator: ", ")
+                let suffix = extra.count > 5 ? " (+\(extra.count - 5) more)" : ""
+                findings.append(Finding(
+                    path: path,
+                    message: "localization table has \(extra.count) extra key(s) absent from `en.json`: \(sample)\(suffix)",
+                    fix: "remove the extra key(s) from `\(path)` or add them to `\(enPath)`"
+                ))
+            }
+        }
         return findings
     }
 

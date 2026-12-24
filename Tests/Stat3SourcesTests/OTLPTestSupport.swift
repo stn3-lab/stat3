@@ -319,6 +319,28 @@ enum OTLPTestSupport {
         defer { Darwin.close(fd) }
         try await body(fd)
     }
+    /// Binds a loopback listener on an OS-assigned port (`127.0.0.1:0`) without `SO_REUSEADDR`.
+    static func withEphemeralBoundSocket(_ body: (Int32, UInt16) async throws -> Void) async throws {
+        let fd = try loopbackSocket(port: 0, bind: true)
+        defer { Darwin.close(fd) }
+        var assigned = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &length) == 0 }
+        }
+        guard ok else { throw OTLPReceiverError.listenerFailed("test getsockname: errno \(errno)") }
+        try await body(fd, UInt16(bigEndian: assigned.sin_port))
+    }
+    /// Reserves and releases an OS-assigned loopback port for tests that verify same-port rebind.
+    static func freeLoopbackPort() throws -> UInt16 {
+        let fd = try loopbackSocket(port: 0, bind: true)
+        defer { Darwin.close(fd) }
+        var assigned = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &length) == 0 }
+        }
+        guard ok else { throw OTLPReceiverError.listenerFailed("test getsockname: errno \(errno)") }
+        return UInt16(bigEndian: assigned.sin_port)
+    }
     /// Connects to loopback (`bind: false`) or occupies a port without `SO_REUSEADDR` (`bind: true`).
     static func loopbackSocket(port: UInt16, bind: Bool = false) throws -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)

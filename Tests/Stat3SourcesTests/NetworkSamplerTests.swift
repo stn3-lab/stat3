@@ -1,3 +1,4 @@
+import CoreWLAN
 import Darwin
 import XCTest
 import Stat3Model
@@ -89,6 +90,21 @@ final class NetworkSamplerTests: XCTestCase {
             [.width20MHz, .width40MHz, .width80MHz, .width160MHz].map(NetworkDetailsSampler.widthText),
             ["20 MHz", "40 MHz", "80 MHz", "160 MHz"]
         )
+    }
+
+    func testWiFiPHYModeHandlesKnownCasesWiFi7RawValueAndUnknown() {
+        let cases: [(CWPHYMode, String)] = [
+            (.mode11a, "802.11a"), (.mode11b, "802.11b"), (.mode11g, "802.11g"),
+            (.mode11n, "802.11n"), (.mode11ac, "802.11ac"), (.mode11ax, "802.11ax"), (.modeNone, "—"),
+        ]
+        for (mode, expected) in cases {
+            XCTAssertEqual(NetworkDetailsSampler.phyModeText(mode), expected)
+        }
+        XCTAssertEqual(NetworkDetailsSampler.phyModeText(rawValue: 7), "802.11be")
+        if let wifi7 = CWPHYMode(rawValue: 7) {
+            XCTAssertEqual(NetworkDetailsSampler.phyModeText(wifi7), "802.11be")
+        }
+        XCTAssertEqual(NetworkDetailsSampler.phyModeText(rawValue: 99), "—")
     }
 
     private func cachedMetadata(

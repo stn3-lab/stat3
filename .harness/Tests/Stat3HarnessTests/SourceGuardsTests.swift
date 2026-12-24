@@ -873,4 +873,57 @@ final class SourceGuardsTests: XCTestCase {
         )
         XCTAssertTrue(findings(in: tree).isEmpty, findings(in: tree).map(\.description).joined(separator: "\n"))
     }
+
+    func testLocalizationKeyParityGuard() throws {
+        let tree = try FixtureTree(files: CleanTree.files)
+        defer { tree.destroy() }
+
+        let validBuildScript = """
+        #!/bin/bash
+        cat > "$app/Contents/Info.plist" <<PLIST
+        <plist version="1.0"><dict>
+            <key>CFBundleLocalizations</key>
+            <array><string>en</string><string>zh-Hans</string></array>
+        </dict></plist>
+        PLIST
+        cat > "$app/Contents/Resources/PrivacyInfo.xcprivacy" <<'PRIVACY'
+        <plist version="1.0"><dict>
+            <key>NSPrivacyAccessedAPITypes</key>
+            <array>
+                <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategorySystemBootTime</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>35F9.1</string></array></dict>
+                <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryFileTimestamp</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string></array></dict>
+                <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryDiskSpace</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>85F4.1</string></array></dict>
+            </array>
+        </dict></plist>
+        PRIVACY
+        """
+        try tree.write(SourceGuardsCheck.packagingScript, validBuildScript)
+        try tree.write("Sources/Stat3UI/Resources/en.json", #"{"a.title": "A", "b.title": "B"}"# + "\n")
+        try tree.write("Sources/Stat3UI/Resources/zh-Hans.json", #"{"a.title": "A-zh", "b.title": "B-zh"}"# + "\n")
+        XCTAssertTrue(findings(in: tree).isEmpty, findings(in: tree).map(\.description).joined(separator: "\n"))
+
+        // Missing key in zh-Hans.json is reported.
+        try tree.write("Sources/Stat3UI/Resources/zh-Hans.json", #"{"a.title": "A-zh"}"# + "\n")
+        XCTAssertTrue(findings(in: tree).contains {
+            $0.path == "Sources/Stat3UI/Resources/zh-Hans.json" && $0.message.contains("missing") && $0.message.contains("b.title")
+        })
+
+        // Extra key in zh-Hans.json is reported.
+        try tree.write("Sources/Stat3UI/Resources/zh-Hans.json", #"{"a.title": "A-zh", "b.title": "B-zh", "c.extra": "C-zh"}"# + "\n")
+        XCTAssertTrue(findings(in: tree).contains {
+            $0.path == "Sources/Stat3UI/Resources/zh-Hans.json" && $0.message.contains("extra") && $0.message.contains("c.extra")
+        })
+
+        // Malformed JSON is reported.
+        try tree.write("Sources/Stat3UI/Resources/zh-Hans.json", "{not valid json\n")
+        XCTAssertTrue(findings(in: tree).contains {
+            $0.path == "Sources/Stat3UI/Resources/zh-Hans.json" && $0.message.contains("JSON string dictionary")
+        })
+
+        // Missing required zh-Hans.json is reported when en.json exists.
+        try tree.remove("Sources/Stat3UI/Resources/zh-Hans.json")
+        XCTAssertTrue(findings(in: tree).contains {
+            $0.path == "Sources/Stat3UI/Resources/zh-Hans.json" && $0.message.contains("missing")
+        })
+    }
 }

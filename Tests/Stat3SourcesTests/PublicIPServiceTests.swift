@@ -155,6 +155,43 @@ final class PublicIPServiceTests: XCTestCase {
         XCTAssertNil(addresses.ipv4, "responses larger than 4 KiB must be rejected")
         XCTAssertEqual(addresses.ipv6, "2001:db8::4")
     }
+
+    func testHTTP5xxAnd429StatusCodesAreRejected() async {
+        // Single-family 503 preserves the healthy family without reporting unreachable.
+        let (partial, _) = await fetchStub {
+            $0.ipv4Status = 503
+            $0.ipv6Status = 200
+        }
+        XCTAssertNil(partial.ipv4)
+        XCTAssertEqual(partial.ipv6, "2001:db8::4")
+        XCTAssertNil(partial.failure)
+
+        // Both families returning 5xx or 429 (even with valid IP bodies) report `.unreachable`.
+        for (v4Status, v6Status) in [(500, 429), (429, 502), (503, 503)] {
+            let (addresses, recorded) = await fetchStub {
+                $0.ipv4Status = v4Status
+                $0.ipv6Status = v6Status
+            }
+            assertDeclaredEndpoints(recorded)
+            XCTAssertNil(addresses.ipv4, "HTTP \(v4Status) must be rejected")
+            XCTAssertNil(addresses.ipv6, "HTTP \(v6Status) must be rejected")
+            XCTAssertEqual(addresses.failure, .unreachable)
+        }
+    }
+
+    func testRequestTimeoutExpirationReportsUnreachableOrPreservesOtherFamily() async {
+        let started = ContinuousClock.now
+        let (timedOut, recorded) = await fetchStub(timeout: 0.15) { $0.hangRequests = true }
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2), "expired fetch must not hang")
+        assertDeclaredEndpoints(recorded)
+        XCTAssertTrue(timedOut.isEmpty)
+        XCTAssertEqual(timedOut.failure, .unreachable)
+
+        let (partial, _) = await fetchStub(timeout: 0.15) { $0.hangIPv4 = true }
+        XCTAssertNil(partial.ipv4)
+        XCTAssertEqual(partial.ipv6, "2001:db8::4")
+        XCTAssertNil(partial.failure)
+    }
 }
 
 /// A URLProtocol stub: no socket, no DNS, no real request. It records exactly what `URLSession`
@@ -162,7 +199,8 @@ final class PublicIPServiceTests: XCTestCase {
 private final class StubPublicIPProtocol: URLProtocol {
     struct State: Sendable {
         var urls: [URL] = []
-        var redirectIPv4 = false, hangRequests = false
+        var redirectIPv4 = false, hangRequests = false, hangIPv4 = false
+        var ipv4Status = 200, ipv6Status = 200
         var ipv4Body = "203.0.113.4", ipv6Body = "2001:db8::4"
     }
 
@@ -177,7 +215,7 @@ private final class StubPublicIPProtocol: URLProtocol {
     override func startLoading() {
         guard let url = request.url else { client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return }
         let snapshot = Self.state.withLock { $0.urls.append(url); return $0 }
-        if snapshot.hangRequests { return }
+        if snapshot.hangRequests || (snapshot.hangIPv4 && url.host == "ipv4.icanhazip.com") { return }
 
         if url.host == "ipv4.icanhazip.com", snapshot.redirectIPv4 {
             let target = URL(string: "https://example.invalid/ip")!
@@ -187,8 +225,10 @@ private final class StubPublicIPProtocol: URLProtocol {
             return
         }
 
-        let body = url.host == "ipv4.icanhazip.com" ? snapshot.ipv4Body : (url.host == "ipv6.icanhazip.com" ? snapshot.ipv6Body : "198.51.100.9")
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!
+        let isIPv4 = url.host == "ipv4.icanhazip.com", isIPv6 = url.host == "ipv6.icanhazip.com"
+        let status = isIPv4 ? snapshot.ipv4Status : (isIPv6 ? snapshot.ipv6Status : 200)
+        let body = isIPv4 ? snapshot.ipv4Body : (isIPv6 ? snapshot.ipv6Body : "198.51.100.9")
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)

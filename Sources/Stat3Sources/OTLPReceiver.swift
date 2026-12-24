@@ -28,6 +28,11 @@ public struct LoopbackEndpoint: Equatable, Hashable, Sendable {
         (self.port, self.nwPort) = (port, nwPort)
     }
 
+    /// Internal test-only loopback endpoint bound strictly to `127.0.0.1` on an OS-assigned port.
+    static let ephemeral = LoopbackEndpoint(ephemeral: ())
+
+    private init(ephemeral _: Void) { (self.port, self.nwPort) = (0, .any) }
+
     var nwEndpoint: NWEndpoint { .hostPort(host: NWEndpoint.Host(Self.host), port: nwPort) }
 }
 
@@ -89,24 +94,41 @@ public final class OTLPReceiver: MetricSource, @unchecked Sendable {
     private var generation: UInt64 = 0
     private var delivery = SourceHealth()
 
-    public init(
+    public convenience init(
         port: UInt16 = defaultPort, maxBodyBytes: Int = 1_048_576, bufferSize: Int = 8,
         maxConcurrentConnections: Int = defaultMaxConcurrentConnections, connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout
     ) {
-        (self.endpoint, self.port) = (try? LoopbackEndpoint(port: port), port)
-        self.maxBodyBytes = min(max(maxBodyBytes, 1_024), Self.maxAllowedBodyBytes)
-        self.maxConcurrentConnections = max(maxConcurrentConnections, 1)
-        let timeoutNs = Self.timeoutNanoseconds(for: connectionIdleTimeout)
-        (self.idleTimeoutNs, self.idleLeewayNs) = (timeoutNs, min(250_000_000, timeoutNs / 2))
-        (self.batches, self.continuation) = AsyncStream.makeStream(of: SourceBatch.self, bufferingPolicy: .bufferingOldest(max(bufferSize, 1)))
+        self.init(endpoint: try? LoopbackEndpoint(port: port), port: port, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
+                  maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout)
     }
 
     public convenience init(
         endpoint: LoopbackEndpoint, maxBodyBytes: Int = 1_048_576, bufferSize: Int = 8,
         maxConcurrentConnections: Int = defaultMaxConcurrentConnections, connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout
     ) {
-        self.init(port: endpoint.port, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
+        self.init(endpoint: endpoint, port: endpoint.port, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
                   maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout)
+    }
+
+    /// Internal test-only receiver bound to `127.0.0.1:0` so parallel tests never collide on fixed ports.
+    static func ephemeralForTesting(
+        maxBodyBytes: Int = 1_048_576, bufferSize: Int = 8,
+        maxConcurrentConnections: Int = defaultMaxConcurrentConnections, connectionIdleTimeout: TimeInterval = defaultConnectionIdleTimeout
+    ) -> OTLPReceiver {
+        OTLPReceiver(endpoint: .ephemeral, port: 0, maxBodyBytes: maxBodyBytes, bufferSize: bufferSize,
+                     maxConcurrentConnections: maxConcurrentConnections, connectionIdleTimeout: connectionIdleTimeout)
+    }
+
+    private init(
+        endpoint: LoopbackEndpoint?, port: UInt16, maxBodyBytes: Int, bufferSize: Int,
+        maxConcurrentConnections: Int, connectionIdleTimeout: TimeInterval
+    ) {
+        (self.endpoint, self.port) = (endpoint, port)
+        self.maxBodyBytes = min(max(maxBodyBytes, 1_024), Self.maxAllowedBodyBytes)
+        self.maxConcurrentConnections = max(maxConcurrentConnections, 1)
+        let timeoutNs = Self.timeoutNanoseconds(for: connectionIdleTimeout)
+        (self.idleTimeoutNs, self.idleLeewayNs) = (timeoutNs, min(250_000_000, timeoutNs / 2))
+        (self.batches, self.continuation) = AsyncStream.makeStream(of: SourceBatch.self, bufferingPolicy: .bufferingOldest(max(bufferSize, 1)))
     }
 
     deinit {

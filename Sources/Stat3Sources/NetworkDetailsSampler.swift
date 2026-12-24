@@ -289,16 +289,27 @@ public final class NetworkDetailsSampler: Sendable {
     static func wifiDetails(for deviceName: String) -> NetworkWiFi? {
         guard let interface = CWWiFiClient.shared().interface(withName: deviceName), interface.powerOn() else { return nil }
         let channel = interface.wlanChannel(), rate = interface.transmitRate(), rssi = interface.rssiValue(), noise = interface.noiseMeasurement()
-        let phyModes: [CWPHYMode: String] = [
-            .mode11a: "802.11a", .mode11b: "802.11b", .mode11g: "802.11g",
-            .mode11n: "802.11n", .mode11ac: "802.11ac", .mode11ax: "802.11ax", .mode11be: "802.11be",
-        ]
         let bands: [CWChannelBand: String] = [.band2GHz: "2GHz", .band5GHz: "5GHz", .band6GHz: "6GHz"]
         return NetworkWiFi(
-            phyMode: phyModes[interface.activePHYMode()] ?? "—", band: channel.flatMap { bands[$0.channelBand] },
+            phyMode: phyModeText(interface.activePHYMode()), band: channel.flatMap { bands[$0.channelBand] },
             transmitRateMbps: rate > 0 ? rate : nil, rssi: rssi != 0 ? rssi : nil, noise: noise != 0 ? noise : nil,
             channel: channel.map { "\($0.channelNumber)" + (widthText($0.channelWidth).map { " (\($0))" } ?? "") }
         )
+    }
+
+    static func phyModeText(_ mode: CWPHYMode) -> String { phyModeText(rawValue: mode.rawValue) }
+
+    static func phyModeText(rawValue: Int) -> String {
+        switch rawValue {
+        case CWPHYMode.mode11a.rawValue: "802.11a"
+        case CWPHYMode.mode11b.rawValue: "802.11b"
+        case CWPHYMode.mode11g.rawValue: "802.11g"
+        case CWPHYMode.mode11n.rawValue: "802.11n"
+        case CWPHYMode.mode11ac.rawValue: "802.11ac"
+        case CWPHYMode.mode11ax.rawValue: "802.11ax"
+        case 7: "802.11be" // Wi-Fi 7 (`CWPHYMode.mode11be` is absent from the macOS 15 SDK)
+        default: "—"
+        }
     }
 
     static func widthText(_ width: CWChannelWidth) -> String? {

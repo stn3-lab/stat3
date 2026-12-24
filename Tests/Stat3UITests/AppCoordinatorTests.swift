@@ -6,7 +6,7 @@ import XCTest
 @testable import Stat3UI
 import Stat3Charts
 import Stat3Model
-import Stat3Sources
+@testable import Stat3Sources
 @testable import Stat3Store
 
 final class AppCoordinatorTests: XCTestCase {
@@ -484,11 +484,14 @@ final class AppCoordinatorTests: XCTestCase {
             let stateChanged = try await unwrapAsync(await coordinator.currentSnapshot(ifChangedSince: first.revision), "a listener failure is a snapshot change")
             XCTAssertTrue(stateChanged.otlpListener == failure && stateChanged.revision == first.revision)
         }
-        for (port, multiplexed) in [(14_353 as UInt16, false), (14_354 as UInt16, true)] {
-            let receiver = OTLPReceiver(port: port), wrapped: any MetricSource = multiplexed ? MultiplexedSource(sources: [TestMetricSource(), receiver]) : receiver
+        for multiplexed in [false, true] {
+            let receiver = OTLPReceiver.ephemeralForTesting(), wrapped: any MetricSource = multiplexed ? MultiplexedSource(sources: [TestMetricSource(), receiver]) : receiver
             try await withRecordingCoordinator(source: wrapped, otlpReceiver: multiplexed ? receiver : nil, paused: true) { _, snapshots in
                 XCTAssertNotNil(receiver.onListenerStateChange)
-                await assertEventually("listener transition to .listening must publish a fresh snapshot immediately even while paused") { snapshots.withLock { $0.contains { $0.otlpListener == .listening(port: port) } } }
+                await assertEventually("listener transition to .listening must publish a fresh snapshot immediately even while paused") {
+                    guard let port = receiver.boundPort else { return false }
+                    return snapshots.withLock { $0.contains { $0.otlpListener == .listening(port: port) } }
+                }
             }
             XCTAssertNil(receiver.onListenerStateChange, "stop() must clear onListenerStateChange so no stale callback closure is retained")
         }

@@ -559,4 +559,121 @@ final class MetricStoreTests: XCTestCase {
         store.close()
         XCTAssertThrowsError(try store.activeSeries(since: S.date(0))) { XCTAssertEqual($0 as? StoreError, .closed) }
     }
+
+    func testUnsupportedSchemaVersionThrowsWithoutQuarantining() throws {
+        let (url, descriptor, _) = try S.persistedCPUFixture("stat3-unsupported-schema", in: self)
+        try S.withPersistedStore(at: url) { try S.writeOne($0, descriptor, 0.5, at: 1_000) }
+
+        let rawDB = try SQLiteDatabase(path: url.path)
+        try rawDB.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+        rawDB.close()
+
+        XCTAssertThrowsError(try MetricStore(url: url)) { error in
+            XCTAssertEqual(error as? StoreError, .unsupportedSchema(2))
+            XCTAssertTrue(String(describing: error).contains("2"))
+        }
+        // Unsupported future schema must not be quarantined or overwritten.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+        XCTAssertFalse(siblings.contains { $0.hasPrefix(url.lastPathComponent + ".corrupt-") })
+    }
+
+    func testWALOnlyCorruptionRecoversCleanlyWithValidMainDatabase() throws {
+        let (url, descriptor, key) = try S.persistedCPUFixture("stat3-corrupt-wal", in: self)
+        try S.withPersistedStore(at: url) { try S.writeOne($0, descriptor, 0.42, at: 1_000) }
+        XCTAssertEqual(S.walBytes(for: url), 0, "main database must be cleanly checkpointed first")
+
+        // 1. Garbage `-wal` sidecar beside an intact main DB file recovers cleanly.
+        try Data(repeating: 0xDE, count: 4_096).write(to: URL(fileURLWithPath: url.path + "-wal"))
+        XCTAssertGreaterThan(S.walBytes(for: url), 0)
+
+        let recovered = try MetricStore(url: url)
+        if let quarantined = recovered.quarantinedCorruptPath {
+            addTeardownBlock { S.removeSQLiteFiles(atPath: quarantined) }
+            try recovered.register(source: S.source, kind: "local")
+            try recovered.register(resource: S.resource, source: S.source)
+        } else {
+            // SQLite ignored the invalid WAL header and preserved the checkpointed main DB.
+            try assertLatestValue(recovered, key, equals: 0.42)
+        }
+        try S.writeOne(recovered, descriptor, 0.91, at: 2_000)
+        try assertLatestValue(recovered, key, equals: 0.91)
+        recovered.close()
+
+        // 2. Active uncheckpointed `-wal` with corrupted frame bytes recovers cleanly on reopen.
+        let mainBeforeCrash = try Data(contentsOf: url)
+        let store2 = try MetricStore(url: url)
+        let (reader, _) = try S.openReaderSnapshot(at: url)
+        try S.writeOne(store2, descriptor, 0.99, at: 3_000)
+        store2.close() // Reader holds snapshot so the write stays uncheckpointed in `-wal`.
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        var walData = try Data(contentsOf: walURL)
+        try S.closeReader(reader)
+        XCTAssertGreaterThan(walData.count, 64)
+        for offset in 32..<min(walData.count, 128) { walData[offset] ^= 0xFF }
+        // Simulate a crash snapshot: main DB prior to checkpoint + corrupted uncheckpointed `-wal`.
+        try mainBeforeCrash.write(to: url)
+        try walData.write(to: walURL)
+        try? FileManager.default.removeItem(atPath: url.path + "-shm")
+
+        let recovered2 = try MetricStore(url: url)
+        defer { recovered2.close() }
+        if let quarantined = recovered2.quarantinedCorruptPath {
+            addTeardownBlock { S.removeSQLiteFiles(atPath: quarantined) }
+            try recovered2.register(source: S.source, kind: "local")
+            try recovered2.register(resource: S.resource, source: S.source)
+        } else {
+            try assertLatestValue(recovered2, key, equals: 0.91)
+        }
+        try S.writeOne(recovered2, descriptor, 0.95, at: 4_000)
+        try assertLatestValue(recovered2, key, equals: 0.95)
+    }
+
+    func testConcurrentReadersAndWritersStressTest() async throws {
+        let (url, descriptor, key) = try S.persistedCPUFixture("stat3-concurrent-stress", in: self)
+        let store = try S.openStore(at: url)
+        defer { store.close() }
+        let readerStore = try MetricStore(url: url)
+        defer { readerStore.close() }
+
+        let totalWrites = 40
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            // Concurrent writer hammering the primary store while maintaining periodically.
+            group.addTask {
+                for step in 1...totalWrites {
+                    let ts = 10_000.0 + Double(step)
+                    try S.writeOne(store, descriptor, Double(step) / 100.0, at: ts)
+                    if step.isMultiple(of: 10) {
+                        _ = try store.maintain(now: S.date(ts + 5))
+                    }
+                }
+            }
+            // Concurrent same-instance readers exercising the serial queue under write load.
+            for _ in 0..<2 {
+                group.addTask {
+                    for _ in 0..<totalWrites {
+                        _ = try store.latest(for: key)
+                        _ = try store.series(for: key, from: S.date(9_000), to: S.date(20_000))
+                        _ = try store.activeSeries(since: S.date(9_000))
+                    }
+                }
+            }
+            // Concurrent cross-connection WAL reader verifying isolation without SQLITE_BUSY failures.
+            group.addTask {
+                var maxObserved = 0.0
+                for _ in 0..<totalWrites {
+                    if let latest = try readerStore.latest(for: key) {
+                        XCTAssertGreaterThanOrEqual(latest.point.value, maxObserved)
+                        maxObserved = latest.point.value
+                    }
+                    _ = try readerStore.recentSeries(since: S.date(9_000))
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        try assertLatestValue(store, key, equals: Double(totalWrites) / 100.0)
+        XCTAssertEqual(try store.series(for: key, from: S.date(9_000), to: S.date(20_000)).count, totalWrites)
+        try assertLatestValue(readerStore, key, equals: Double(totalWrites) / 100.0)
+    }
 }

@@ -512,6 +512,33 @@ final class LocalSystemSourceTests: XCTestCase {
         XCTAssertTrue(single.perCore == [0.375] && multi.perCore == [1, 0, 0] && abs(multi.total - 0.5) < 1e-6)
         XCTAssertTrue(CPUUsage.snapshot(previous: steady, current: steady) == nil && CPUUsage.snapshot(previous: [zero], current: []) == nil)
     }
+
+    func testCPUUsageAndMemoryPageCountersHandleUInt32MaxWraparound() throws {
+        // Every CPUTicks lane wraps past UInt32.max simultaneously across cores.
+        let prev = [
+            CPUTicks(user: UInt32.max - 19, system: UInt32.max - 9, idle: UInt32.max - 49, nice: UInt32.max - 4),
+            CPUTicks(user: UInt32.max, system: 10, idle: UInt32.max - 2, nice: 0),
+        ]
+        let curr = [
+            CPUTicks(user: 5, system: 15, idle: 10, nice: 5), // deltas: user=25, nice=10, sys=25, idle=60 -> busy=60/120 = 0.5
+            CPUTicks(user: 0, system: 10, idle: 0, nice: 0),  // deltas: user=1, nice=0, sys=0, idle=3 -> busy=1/4 = 0.25
+        ]
+        let wrapped = try XCTUnwrap(CPUUsage.snapshot(previous: prev, current: curr))
+        XCTAssertEqual(wrapped.perCore.count, 2)
+        XCTAssertEqual(wrapped.perCore[0], 0.5, accuracy: 1e-9)
+        XCTAssertEqual(wrapped.perCore[1], 0.25, accuracy: 1e-9)
+        XCTAssertEqual(wrapped.user, 36.0 / 124.0, accuracy: 1e-9)
+        XCTAssertEqual(wrapped.system, 25.0 / 124.0, accuracy: 1e-9)
+        XCTAssertEqual(wrapped.total, 61.0 / 124.0, accuracy: 1e-9)
+
+        // Memory page counters cross UInt32.max cleanly in 64-bit arithmetic and never underflow on counter reset/wrap.
+        let max32 = UInt64(UInt32.max)
+        XCTAssertEqual(RateCounter.monotonicDelta(from: nil, to: max32), 0)
+        XCTAssertEqual(RateCounter.monotonicDelta(from: max32 - 5, to: max32 + 10), 15)
+        XCTAssertEqual(RateCounter.monotonicDelta(from: max32, to: max32), 0)
+        XCTAssertEqual(RateCounter.monotonicDelta(from: max32, to: 12), 12)
+        XCTAssertEqual(RateCounter.monotonicDelta(from: UInt64.max, to: 7), 7)
+    }
 }
 
 final class GPUSamplerTests: XCTestCase {

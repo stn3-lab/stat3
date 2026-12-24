@@ -52,8 +52,16 @@ staged_app="$stage_tmp/Stat3.app"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
 
 cp "$binary" "$staged_app/Contents/MacOS/Stat3"
-cp Sources/Stat3UI/Resources/en.json "$staged_app/Contents/Resources/en.json"
-cp Sources/Stat3UI/Resources/zh-Hans.json "$staged_app/Contents/Resources/zh-Hans.json"
+shopt -s nullglob
+localization_files=(Sources/Stat3UI/Resources/*.json)
+shopt -u nullglob
+if [[ ${#localization_files[@]} -eq 0 ]]; then
+  echo "missing localization resources in Sources/Stat3UI/Resources/*.json" >&2
+  exit 1
+fi
+for loc_file in "${localization_files[@]}"; do
+  cp "$loc_file" "$staged_app/Contents/Resources/$(basename "$loc_file")"
+done
 cp "$preset" "$staged_app/Contents/Resources/local-ai-agent.json"
 
 xcrun actool \

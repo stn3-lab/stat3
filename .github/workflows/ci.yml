@@ -43,3 +43,16 @@ jobs:
 
       - name: Build arm64 release app bundle
         run: bash scripts/build-app.sh release
+
+      - name: Verify release app bundle
+        run: |
+          plutil -lint build/Stat3.app/Contents/Info.plist
+          plutil -lint build/Stat3.app/Contents/Resources/PrivacyInfo.xcprivacy
+          archs="$(lipo -archs build/Stat3.app/Contents/MacOS/Stat3)"
+          test "$archs" = "arm64"
+          shopt -s nullglob
+          localization_files=(Sources/Stat3UI/Resources/*.json)
+          test "${#localization_files[@]}" -gt 0
+          for loc in "${localization_files[@]}"; do
+            test -f "build/Stat3.app/Contents/Resources/$(basename "$loc")"
+          done

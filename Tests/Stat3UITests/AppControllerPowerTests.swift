@@ -319,24 +319,28 @@ final class AppControllerPowerTests: XCTestCase {
     }
 
     func testWakeNotificationRecoversFailedOTLPReceiverWithoutRestartingCoordinator() async throws {
-        let port: UInt16 = 14_359, receiver = OTLPReceiver(port: port)
+        let receiver = OTLPReceiver.ephemeralForTesting()
         let (app, _, workspaceCenter, _) = try U.testApp(prefix: "stat3-wake-otlp", sourceFactory: { _ in receiver }, in: self)
         app.start()
-        await assertEventually("OTLP receiver must start listening") { receiver.listenerState == .listening(port: port) && app.snapshot.otlpListener == .listening(port: port) }
+        await assertEventually("OTLP receiver must start listening") {
+            guard let port = receiver.boundPort else { return false }
+            return receiver.listenerState == .listening(port: port) && app.snapshot.otlpListener == .listening(port: port)
+        }
         XCTAssertEqual([app.coordinatorStartCount, app.coordinatorRestartCount], [1, 0])
 
-        for (simulated, expectedAfterWake, recovers) in [
-            (OTLPListenerState.failed(.networkDown), OTLPListenerState.listening(port: port), true),
-            (.failed(.addressInUse), .failed(.addressInUse), false),
-        ] {
+        for (simulated, recovers) in [(OTLPListenerState.failed(.networkDown), true), (.failed(.addressInUse), false)] {
             U.post(workspaceCenter, NSWorkspace.willSleepNotification)
             receiver.simulateListenerStateForTesting(simulated)
             await assertEventually { app.snapshot.otlpListener == simulated }
             U.post(workspaceCenter, NSWorkspace.didWakeNotification)
-            if recovers { await assertEventually { receiver.listenerState == expectedAfterWake && app.snapshot.otlpListener == expectedAfterWake } }
-            else {
+            if recovers {
+                await assertEventually {
+                    guard let port = receiver.boundPort else { return false }
+                    return receiver.listenerState == .listening(port: port) && app.snapshot.otlpListener == .listening(port: port)
+                }
+            } else {
                 try? await Task.sleep(for: .milliseconds(80))
-                XCTAssertEqual(receiver.listenerState, expectedAfterWake)
+                XCTAssertEqual(receiver.listenerState, simulated)
             }
             XCTAssertEqual([app.coordinatorStartCount, app.coordinatorRestartCount], [1, 0])
         }

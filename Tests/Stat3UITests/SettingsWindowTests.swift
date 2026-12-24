@@ -180,12 +180,13 @@ final class SettingsWindowTests: XCTestCase {
     }
 
     func testTheAppearancePageOffersTheChartStyleSwitch() throws {
-        let h = try H(page: .general, trackChanges: true), control = try h.segmented("settings.chartStyle")
-        XCTAssertTrue(control.segmentCount == ChartStyle.allCases.count && control.selectedSegment == ChartStyle.allCases.firstIndex(of: .fineTicks)
-                      && (0..<control.segmentCount).map { control.label(forSegment: $0) ?? "" } == ChartStyle.allCases.map { text($0.titleKey) })
-        try pickCase(ChartStyle.pixelMatrix, in: control)
-        XCTAssertTrue(h.written?.chartStyle == .pixelMatrix && DS.chartStyle == .pixelMatrix)
-        DS.chartStyle = .fineTicks
+        try U.withVisualDefaults(chartStyle: .fineTicks) {
+            let h = try H(page: .general, trackChanges: true), control = try h.segmented("settings.chartStyle")
+            XCTAssertTrue(control.segmentCount == ChartStyle.allCases.count && control.selectedSegment == ChartStyle.allCases.firstIndex(of: .fineTicks)
+                          && (0..<control.segmentCount).map { control.label(forSegment: $0) ?? "" } == ChartStyle.allCases.map { text($0.titleKey) })
+            try pickCase(ChartStyle.pixelMatrix, in: control)
+            XCTAssertTrue(h.written?.chartStyle == .pixelMatrix && DS.chartStyle == .pixelMatrix)
+        }
     }
 
     func testAFileWithoutAChartStyleDecodesAsFineTicks() throws {

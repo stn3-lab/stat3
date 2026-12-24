@@ -33,7 +33,7 @@ final class OTLPReceiverTests: XCTestCase {
     }
     private func sharedRunningReceiver() async throws -> (OTLPReceiver, UInt16) {
         if let existing = Self.sharedBox.withLock({ $0 }) { return existing }
-        let receiver = OTLPReceiver(port: 14_350, maxBodyBytes: 2_048), port = try await T.startReady(receiver)
+        let receiver = OTLPReceiver.ephemeralForTesting(maxBodyBytes: 2_048), port = try await T.startReady(receiver)
         Self.sharedBox.withLock { $0 = (receiver, port) }
         return (receiver, port)
     }
@@ -76,15 +76,17 @@ final class OTLPReceiverTests: XCTestCase {
         if let notice { XCTAssertEqual(health.notice, notice, file: file, line: line) }
         return health
     }
-    private func startConflictingReceiver(port: UInt16, verify: (OTLPReceiver, OSAllocatedUnfairLock<[OTLPListenerState]>) async throws -> Void = { _, _ in }) async throws -> OTLPReceiver {
-        let receiver = OTLPReceiver(port: port), seen = recordStates(on: receiver)
-        try await T.withSocket(port: port, bind: true) { _ in
+    private func startConflictingReceiver(verify: (OTLPReceiver, OSAllocatedUnfairLock<[OTLPListenerState]>) async throws -> Void = { _, _ in }) async throws -> OTLPReceiver {
+        var conflicting: OTLPReceiver?
+        try await T.withEphemeralBoundSocket { _, port in
+            let receiver = OTLPReceiver(port: port), seen = recordStates(on: receiver)
+            conflicting = receiver
             _ = try? await receiver.start()
             await T.waitUntil(timeout: 2) { receiver.listenerState.map(Self.isFailed) ?? false }
             XCTAssertEqual(receiver.listenerState, .failed(.addressInUse))
             try await verify(receiver, seen)
         }
-        return receiver
+        return try XCTUnwrap(conflicting)
     }
     private func assertJSONDelivered(receiver: OTLPReceiver, port: UInt16, bodyData: Data = OTLPTestSupport.jsonFixtureData, headers: [String: String] = [:], expectedSamples: Int = 3, file: StaticString = #filePath, line: UInt = #line) async throws -> SourceBatch {
         let (body, _, received) = try await T.postAndReceive(receiver: receiver, port: port, bodyData: bodyData, headers: headers, file: file, line: line)
@@ -107,7 +109,7 @@ final class OTLPReceiverTests: XCTestCase {
 
     func testBatchesDroppedByAFullQueueTerminatedDeliveryAndArrivalLag() async throws {
         // Full delivery queue returns 429 with Retry-After, preserves keep-alive, and recovers once drained.
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_321, bufferSize: 2)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(bufferSize: 2)) { receiver, port in
             for index in 0..<5 {
                 let (_, http) = try await T.post(port: port, bodyData: T.jsonFixtureData)
                 XCTAssertEqual(http.statusCode, index < 2 ? 200 : 429)
@@ -124,7 +126,7 @@ final class OTLPReceiverTests: XCTestCase {
         }
 
         // Terminated downstream consumer returns 503 and closes connection without counting batches.
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_347)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting()) { receiver, port in
             let started = AsyncStream<Void>.makeStream()
             let consumer = Task {
                 var iterator = receiver.batches.makeAsyncIterator()
@@ -140,7 +142,7 @@ final class OTLPReceiverTests: XCTestCase {
             try assertHealth(receiver, received: 0, dropped: 0)
         }
         // Minute-old sample timestamp surfaces as lagged arrival health.
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_322)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting()) { receiver, port in
             let nanos = Int(Date().addingTimeInterval(-60).timeIntervalSince1970 * 1_000_000_000)
             _ = try await T.postAndReceive(receiver: receiver, port: port, bodyData: T.jsonMetricsData([T.jsonGauge("custom.late", points: [T.jsonPoint(time: "\(nanos)", double: "1")])]))
             XCTAssertGreaterThan(try XCTUnwrap(try assertHealth(receiver, received: 1, dropped: 0, notice: .lagged).timestampLag), 50, "a minute-old timestamp arrives a minute late")
@@ -148,7 +150,7 @@ final class OTLPReceiverTests: XCTestCase {
     }
 
     func testBackpressurePreservesAcceptedFIFOBatches() async throws {
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_359, bufferSize: 2)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(bufferSize: 2)) { receiver, port in
             func postMetric(_ name: String) async throws -> Int {
                 try await T.post(port: port, bodyData: T.jsonMetricsData([T.jsonGauge(name, points: [T.jsonPoint(double: "1")])])).1.statusCode
             }
@@ -185,7 +187,7 @@ final class OTLPReceiverTests: XCTestCase {
 
     /// Bind conflict, POSIX issue mapping, stop/no-restart, rebind, start/stop race, waitUntilReady unblocking, and LoopbackEndpoint.
     func testListenerLifecycleBindConflictRebindRaceAndEndpoint() async throws {
-        let conflict = try await startConflictingReceiver(port: 14_330) { receiver, seen in
+        let conflict = try await startConflictingReceiver { receiver, seen in
             XCTAssertNil(receiver.boundPort)
             await T.waitUntil(timeout: 2) { seen.withLock { $0.contains(where: Self.isFailed) } }
             await assertAsyncThrows("a failed listener must not report a bound port") { _ = try await receiver.waitUntilReady(timeout: 0.5) }
@@ -203,7 +205,7 @@ final class OTLPReceiverTests: XCTestCase {
         await stopped.stop()
         await assertAsyncThrows("a stopped receiver must not restart", { try await stopped.start() }) { XCTAssertTrue($0 is OTLPReceiverError) }
 
-        let rebindPort: UInt16 = 14_331, first = OTLPReceiver(port: rebindPort), seen = recordStates(on: first)
+        let first = OTLPReceiver.ephemeralForTesting(), seen = recordStates(on: first)
         let boundFirst = try await T.startReady(first)
         assertListening(first, port: boundFirst)
         await T.waitUntil(timeout: 2) { seen.withLock { $0.contains(.listening(port: boundFirst)) } }
@@ -213,9 +215,9 @@ final class OTLPReceiverTests: XCTestCase {
         XCTAssertTrue(lifecycle.first == .starting && lifecycle.last == .stopped && lifecycle.contains(.listening(port: boundFirst)))
         try await Task.sleep(for: .milliseconds(50))
         assertStopped(first)
-        try await T.withRunningReceiver(OTLPReceiver(port: rebindPort)) { second, boundSecond in
-            XCTAssertEqual(boundSecond, rebindPort)
-            assertListening(second, port: rebindPort)
+        try await T.withRunningReceiver(OTLPReceiver(port: boundFirst)) { second, boundSecond in
+            XCTAssertEqual(boundSecond, boundFirst)
+            assertListening(second, port: boundFirst)
         }
 
         let endpoint = try LoopbackEndpoint(port: 14_334), duplicate = try LoopbackEndpoint(port: 14_334), other = try LoopbackEndpoint(port: 14_335)
@@ -224,7 +226,7 @@ final class OTLPReceiverTests: XCTestCase {
         XCTAssertThrowsError(try LoopbackEndpoint(port: 0)) { XCTAssertEqual($0 as? OTLPReceiverError, .invalidPort) }
 
         // Start/stop race frees port cleanly; stop unblocks waitUntilReady, cancels connections, finishes batches, and is idempotent.
-        let racePort: UInt16 = 14_333, racer = OTLPReceiver(port: racePort), start = Task { try await racer.start() }
+        let racePort = try T.freeLoopbackPort(), racer = OTLPReceiver(port: racePort), start = Task { try await racer.start() }
         await Task.yield()
         await racer.stop()
         _ = try? await start.value
@@ -235,13 +237,13 @@ final class OTLPReceiverTests: XCTestCase {
             Darwin.close(fd)
             return true
         }
-        let unstarted = OTLPReceiver(port: 14_337), waitStart = Date(), waitTask = Task { try await unstarted.waitUntilReady(timeout: 5) }
+        let unstarted = OTLPReceiver.ephemeralForTesting(), waitStart = Date(), waitTask = Task { try await unstarted.waitUntilReady(timeout: 5) }
         try await Task.sleep(for: .milliseconds(30))
         await unstarted.stop()
         await assertAsyncThrows("stop must unblock waitUntilReady", { _ = try await waitTask.value }) { XCTAssertEqual($0 as? OTLPReceiverError, .notReady) }
         XCTAssertLessThan(Date().timeIntervalSince(waitStart), 2)
 
-        let connReceiver = OTLPReceiver(port: 14_338, connectionIdleTimeout: 10)
+        let connReceiver = OTLPReceiver.ephemeralForTesting(connectionIdleTimeout: 10)
         let stalled = try connectStalled(port: try await T.startReady(connReceiver))
         defer { Darwin.close(stalled) }
         await waitForConnections(connReceiver, equals: 1)
@@ -262,9 +264,9 @@ final class OTLPReceiverTests: XCTestCase {
         for (input, expected) in [(-5.0, 0.001), (.nan, OTLPReceiver.defaultConnectionIdleTimeout), (.infinity, 3_600), (10_000, 3_600)] {
             XCTAssertEqual(OTLPReceiver.clampedIdleTimeout(input), expected)
         }
-        XCTAssertEqual(OTLPReceiver(port: 14_355, maxBodyBytes: .max, connectionIdleTimeout: .infinity).maxBufferedBytes, Int.max)
+        XCTAssertEqual(OTLPReceiver.ephemeralForTesting(maxBodyBytes: .max, connectionIdleTimeout: .infinity).maxBufferedBytes, Int.max)
 
-        try await T.withRunningReceiver(OTLPReceiver(endpoint: try LoopbackEndpoint(port: 14_334), maxConcurrentConnections: 2, connectionIdleTimeout: 5)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver(endpoint: try LoopbackEndpoint(port: try T.freeLoopbackPort()), maxConcurrentConnections: 2, connectionIdleTimeout: 5)) { receiver, port in
             let first = try connectStalled(port: port), second = try connectStalled(port: port)
             defer { [first, second].forEach { Darwin.close($0) } }
             await waitForConnections(receiver, equals: 2)
@@ -277,7 +279,7 @@ final class OTLPReceiverTests: XCTestCase {
             await T.waitUntil(timeout: 2) { receiver.activeConnectionCount < 2 }
             try await T.assertPostStatus(port: port, bodyData: T.jsonFixtureData, equals: 200)
         }
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_335, connectionIdleTimeout: 0.2)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(connectionIdleTimeout: 0.2)) { receiver, port in
             let stalled = try connectStalled(port: port)
             defer { Darwin.close(stalled) }
             await waitForConnections(receiver, equals: 1)
@@ -292,7 +294,7 @@ final class OTLPReceiverTests: XCTestCase {
             copy.replaceSubrange((copy.count - 4)..., with: [0x10, 0x00, 0x00, 0x00])
             return copy
         }
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_341, maxBodyBytes: 1_024)) { _, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(maxBodyBytes: 1_024)) { _, port in
             let bombCompressed = try gzipRepeated(0x20, count: 32_768)
             let forgedLarge = forgingISIZE(try gzipRepeated(0x00, count: 4 * 1_024 * 1_024))
             let cumulativeBomb = try gzipRepeated(0x41, count: 600) + gzipRepeated(0x42, count: 600)
@@ -361,14 +363,14 @@ final class OTLPReceiverTests: XCTestCase {
         let (receiver, port) = try await sharedRunningReceiver()
         for validGzip in [compressed, multiMember] { _ = try await assertJSONDelivered(receiver: receiver, port: port, bodyData: validGzip, headers: Self.gzipHeader) }
         for (badGzip, status) in [(corrupted, 400), (overCap, 413)] { try await T.assertPostStatus(port: port, bodyData: badGzip, headers: Self.gzipHeader, equals: status) }
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_346)) { largeReceiver, largePort in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting()) { largeReceiver, largePort in
             let received = try await assertJSONDelivered(receiver: largeReceiver, port: largePort, bodyData: largeMulti, headers: Self.gzipHeader, expectedSamples: 2)
             XCTAssertEqual(Set(received.samples.map(\.series.metric.name.rawValue)), ["custom.member.one", "custom.member.two"])
         }
     }
 
     func testHTTP11KeepAliveAndPartialSuccessResponses() async throws {
-        try await T.withRunningReceiver(OTLPReceiver(port: 14_344, connectionIdleTimeout: 5)) { receiver, port in
+        try await T.withRunningReceiver(OTLPReceiver.ephemeralForTesting(connectionIdleTimeout: 5)) { receiver, port in
             let batchesTask = T.nextBatches(from: receiver, count: 3)
             try await assertKeepAliveSequence(port: port, requests: [
                 ("resp1", Self.contentLength(T.jsonFixtureData), T.jsonFixtureData, true, ["connection: keep-alive"]),
@@ -471,7 +473,7 @@ final class OTLPReceiverTests: XCTestCase {
             ("POST /v1/metrics HTTP/1.0\r\n\(validHeaders)", "200 OK", ""),
         ] { T.assertHTTPResponse(try T.sendRaw(Data(req.utf8), port: port), status: status, label: label) }
 
-        let capped = OTLPReceiver(port: 14_356, maxBodyBytes: .max)
+        let capped = OTLPReceiver.ephemeralForTesting(maxBodyBytes: .max)
         XCTAssertTrue(capped.maxBodyBytes == OTLPReceiver.maxAllowedBodyBytes && capped.maxBodyBytes <= Int.max / 2 - 2)
         try await T.withRunningReceiver(capped) { _, cappedPort in
             try assertRawStatus(port: cappedPort, headers: ["Transfer-Encoding: chunked"], body: Data("7fffffffffffffff\r\n".utf8), status: "413 Payload Too Large")
@@ -539,11 +541,11 @@ final class OTLPReceiverTests: XCTestCase {
             XCTAssertEqual(target.listenerState, state)
         }
 
-        let conflictReceiver = try await startConflictingReceiver(port: 14_357)
+        let conflictReceiver = try await startConflictingReceiver()
         await assertNoWakeRecovery(conflictReceiver, state: .failed(.addressInUse), ".addressInUse must not retry on wake")
         await conflictReceiver.stop()
 
-        let port: UInt16 = 14_358, receiver = OTLPReceiver(port: port)
+        let port = try T.freeLoopbackPort(), receiver = OTLPReceiver(port: port)
         await assertNoWakeRecovery(receiver, state: .stopped, "unstarted receiver must not bind on wake")
         assertAsyncEqual(try await T.startReady(receiver), port)
         for (simulated, expected, message) in [
@@ -563,7 +565,7 @@ final class OTLPReceiverTests: XCTestCase {
         await assertNoWakeRecovery(receiver, state: .stopped, "stopped receiver must never restart on wake")
 
         // Non-finite and non-positive waitUntilReady timeouts fail immediately with .notReady.
-        let idle = OTLPReceiver(port: 14_360)
+        let idle = OTLPReceiver.ephemeralForTesting()
         for badTimeout in [TimeInterval.nan, .infinity, -.infinity, 0, -1] {
             let started = Date()
             await assertAsyncThrows("timeout \(badTimeout) must fail immediately", { _ = try await idle.waitUntilReady(timeout: badTimeout) }) {
@@ -573,23 +575,25 @@ final class OTLPReceiverTests: XCTestCase {
         }
 
         // Concurrent stop() during recoverAfterWake() still awaits listener termination before returning.
-        let racePort: UInt16 = 14_361, racing = OTLPReceiver(port: racePort)
+        let racePort = try T.freeLoopbackPort(), racing = OTLPReceiver(port: racePort)
         assertAsyncEqual(try await T.startReady(racing), racePort)
         racing.simulateListenerStateForTesting(.failed(.networkDown))
         let stopTaskBox = OSAllocatedUnfairLock<Task<Bool, Never>?>(initialState: nil)
-        let stopStarted = DispatchSemaphore(value: 0)
+        let stopTransitioned = DispatchSemaphore(value: 0)
         racing.onListenerStateChange = { state in
+            if state == .stopped {
+                stopTransitioned.signal()
+                return
+            }
             guard state == .starting else { return }
-            let task = Task {
-                stopStarted.signal()
+            let task = Task.detached {
                 await racing.stop()
                 guard let fd = try? T.loopbackSocket(port: racePort, bind: true) else { return false }
                 Darwin.close(fd)
                 return true
             }
             stopTaskBox.withLock { $0 = task }
-            _ = stopStarted.wait(timeout: .now() + 1)
-            Thread.sleep(forTimeInterval: 0.04)
+            XCTAssertEqual(stopTransitioned.wait(timeout: .now() + 2), .success, "stop() must enter .stopped transition deterministically")
         }
         let raceRecovered = await racing.recoverAfterWake()
         XCTAssertFalse(raceRecovered)
@@ -599,8 +603,95 @@ final class OTLPReceiverTests: XCTestCase {
         assertStopped(racing)
     }
 
+    func testOneByteAndSplitBoundaryTCPFramingForCRLFChunkedAndExpectContinue() async throws {
+        // 1. Feed Content-Length, chunked (with trailers), and Expect: 100-continue requests 1 byte at a time.
+        func parseByteByByte(_ raw: Data, expectContinueCount: Int = 0) throws -> OTLPHTTPRequest {
+            var buffer = ConnectionBuffer(), continueCount = 0
+            for index in raw.indices {
+                buffer.data.append(raw[index])
+                switch OTLPHTTPParser.parse(&buffer, maxBodyBytes: 4_096) {
+                case .incomplete:
+                    XCTAssertNotEqual(index, raw.index(before: raw.endIndex), "final byte must complete request")
+                case .sendContinue:
+                    continueCount += 1
+                    XCTAssertNotEqual(index, raw.index(before: raw.endIndex))
+                case .request(let parsed):
+                    XCTAssertEqual(index, raw.index(before: raw.endIndex), "request completed prematurely at byte \(index)")
+                    XCTAssertEqual(continueCount, expectContinueCount)
+                    return parsed
+                case .errorResponse(let err):
+                    XCTFail("unexpected error response at byte \(index): \(String(decoding: err, as: UTF8.self))")
+                    throw OTLPReceiverError.notReady
+                }
+            }
+            throw OTLPReceiverError.notReady
+        }
+
+        let body = T.jsonFixtureData
+        let clReq = T.httpRequest(port: 0, headers: Self.contentLength(body, close: true), body: body)
+        let parsedCL = try parseByteByByte(clReq)
+        XCTAssertEqual(parsedCL.rawBody, body)
+
+        let chunkedBody = T.encodeChunked(body, chunkSize: 17)
+        let chunkedWithTrailer = chunkedBody.dropLast(2) + Data("X-Trailer: ok\r\n\r\n".utf8)
+        let chunkedReq = T.httpRequest(port: 0, headers: ["Transfer-Encoding: chunked", "Connection: close"], body: chunkedWithTrailer)
+        let parsedChunked = try parseByteByByte(chunkedReq)
+        XCTAssertEqual(parsedChunked.rawBody, body)
+
+        let expectReq = T.httpRequest(port: 0, headers: ["Content-Length: \(body.count)", "Expect: 100-continue", "Connection: close"], body: body)
+        let parsedExpect = try parseByteByByte(expectReq, expectContinueCount: 1)
+        XCTAssertEqual(parsedExpect.rawBody, body)
+
+        // 2. Live loopback TCP socket with writes split right across `\r\n\r\n`, chunk boundaries, and `Expect: 100-continue`.
+        let (receiver, port) = try await sharedRunningReceiver()
+        func sendSplit(_ segments: [Data], on fd: Int32) async throws {
+            for (offset, segment) in segments.enumerated() {
+                try T.sendAll(segment, to: fd)
+                if offset + 1 < segments.count { try await Task.sleep(for: .milliseconds(5)) }
+            }
+        }
+
+        // Split right inside header `\r\n\r\n` delimiter and body.
+        let crlfHeader = Data("POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        let crlfBatch = T.nextBatch(from: receiver)
+        try await T.withSocket(port: port) { client in
+            try await sendSplit([
+                crlfHeader.dropLast(3), crlfHeader.suffix(3).prefix(2), crlfHeader.suffix(1),
+                body.prefix(1), body.dropFirst(1).prefix(11), body.dropFirst(12),
+            ], on: client)
+            T.assertHTTPResponse(T.readResponse(from: client, timeoutMs: 2_000), status: "200 OK")
+        }
+        assertAsyncEqual(await crlfBatch.value?.samples.count, 3)
+
+        // Split across chunk-size line, chunk CRLF, and final `0\r\n\r\n`.
+        let chunkHeader = Data("POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".utf8)
+        let c1 = body.prefix(13), c2 = body.dropFirst(13)
+        let chunkBatch = T.nextBatch(from: receiver)
+        try await T.withSocket(port: port) { client in
+            try await sendSplit([
+                chunkHeader,
+                Data("\(String(c1.count, radix: 16))\r".utf8), Data("\n".utf8),
+                c1.prefix(5), c1.dropFirst(5) + Data("\r".utf8), Data("\n".utf8),
+                Data("\(String(c2.count, radix: 16))\r\n".utf8), c2, Data("\r\n0\r".utf8), Data("\n\r".utf8), Data("\n".utf8),
+            ], on: client)
+            T.assertHTTPResponse(T.readResponse(from: client, timeoutMs: 2_000), status: "200 OK")
+        }
+        assertAsyncEqual(await chunkBatch.value?.samples.count, 3)
+
+        // Split `Expect: 100-continue` header across `\r\n\r\n`, await 100 Continue, then send split body.
+        let expectHeader = Data("POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n".utf8)
+        let expectBatch = T.nextBatch(from: receiver)
+        try await T.withSocket(port: port) { client in
+            try await sendSplit([expectHeader.dropLast(2), expectHeader.suffix(2).prefix(1), expectHeader.suffix(1)], on: client)
+            XCTAssertEqual(T.readResponse(from: client, timeoutMs: 800, singleResponse: true), "HTTP/1.1 100 Continue\r\n\r\n")
+            try await sendSplit([body.prefix(1), body.dropFirst(1)], on: client)
+            T.assertHTTPResponse(T.readResponse(from: client, timeoutMs: 2_000), status: "200 OK")
+        }
+        assertAsyncEqual(await expectBatch.value?.samples.count, 3)
+    }
+
     func testDeinitCleansUpStartedListenerConnectionsAndBatchesStream() async throws {
-        let port: UInt16 = 14_362
+        let port = try T.freeLoopbackPort()
         var receiver: OTLPReceiver? = OTLPReceiver(port: port, connectionIdleTimeout: 10)
         weak let weakReceiver = receiver
         let stream = try XCTUnwrap(receiver?.batches)
