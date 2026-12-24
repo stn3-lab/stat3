@@ -83,8 +83,8 @@ enum IOReportLibrary {
     static func forEachChannel(in dictionary: CFDictionary, _ body: (CFDictionary) -> Void) -> Bool {
         let raw = CFDictionaryGetValue(dictionary, Unmanaged.passUnretained(channelsKey).toOpaque())
         guard let array = cfCast(raw, typeID: CFArrayGetTypeID(), as: CFArray.self) else { return false }
-        let dictTypeID = CFDictionaryGetTypeID()
-        for index in 0..<CFArrayGetCount(array) {
+        let dictTypeID = CFDictionaryGetTypeID(), count = CFArrayGetCount(array)
+        for index in 0..<count {
             if let channel = cfCast(CFArrayGetValueAtIndex(array, index), typeID: dictTypeID, as: CFDictionary.self) { body(channel) }
         }
         return true

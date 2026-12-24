@@ -88,15 +88,22 @@ enum OTLPMetricsDecoder {
         return decodeOutcome(now: now) { state in
             for resourceMetrics in request.resourceMetrics ?? [] {
                 let resource = collectAttributes(resourceMetrics.resource?.attributes ?? [], rejectOnLimit: false).resourceID
-                for metric in (resourceMetrics.scopeMetrics ?? []).flatMap({ $0.metrics ?? [] }) {
-                    let (kind, points) = metric.kindAndPoints
-                    state.recordMetric(
-                        resource: resource, name: metric.name, unit: metric.unit, kind: kind,
-                        pointCount: { metric.dataPointCount },
-                        overflowCount: { points.reduce(0) { $0 + ($1.hasNoRecordedValue ? 0 : 1) } }
-                    ) { state, session in
-                        for point in points {
-                            state.addPoint(to: &session, onOverflow: { point.hasNoRecordedValue }, decode: { point.dataPoint })
+                for scopeMetrics in resourceMetrics.scopeMetrics ?? [] {
+                    for metric in scopeMetrics.metrics ?? [] {
+                        let (kind, points) = metric.kindAndPoints
+                        if !points.isEmpty {
+                            let remaining = max(0, maxDataPointsPerRequest - state.processedDataPoints)
+                            let expected = state.samples.count + min(points.count, remaining)
+                            if state.samples.capacity < expected { state.samples.reserveCapacity(expected) }
+                        }
+                        state.recordMetric(
+                            resource: resource, name: metric.name, unit: metric.unit, kind: kind,
+                            pointCount: { metric.dataPointCount },
+                            overflowCount: { points.reduce(0) { $0 + ($1.hasNoRecordedValue ? 0 : 1) } }
+                        ) { state, session in
+                            for point in points {
+                                state.addPoint(to: &session, onOverflow: { point.hasNoRecordedValue }, decode: { point.dataPoint })
+                            }
                         }
                     }
                 }
@@ -214,13 +221,16 @@ enum OTLPMetricsDecoder {
             }
             guard resolvedValue.isFinite else { return drop("non-finite value") }
 
-            let key = SeriesKey(metric: session.descriptor.identity, attributes: MetricAttributes(point.attributes))
+            let attrs = point.attributes.isEmpty ? MetricAttributes.empty : MetricAttributes(point.attributes)
+            let key = SeriesKey(metric: session.descriptor.identity, attributes: attrs)
             guard let sample = try? Sample(series: key, timestamp: timestamp, value: .scalar(resolvedValue)) else {
                 return drop("invalid data point")
             }
             samples.append(sample)
-            sampledIdentities.insert(session.descriptor.identity)
-            session.addedSample = true
+            if !session.addedSample {
+                sampledIdentities.insert(session.descriptor.identity)
+                session.addedSample = true
+            }
         }
 
         private mutating func finishMetric(_ session: MetricSession) {
@@ -283,6 +293,7 @@ enum OTLPMetricsDecoder {
 
     fileprivate static func collectAttributes(_ attributes: [KeyValue], rejectOnLimit: Bool) -> AttributeAccumulator {
         var accumulator = AttributeAccumulator(rejectOnLimit: rejectOnLimit)
+        if !attributes.isEmpty { accumulator.values.reserveCapacity(min(attributes.count, maxAttributesPerEntity)) }
         for attribute in attributes where !accumulator.collect(next: { (attribute.key ?? "", attribute.value?.text) }, onOverflow: {}) { break }
         return accumulator
     }
@@ -354,8 +365,17 @@ private struct OTELTemporality: Decodable {
     let value: Int
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        value = (try? c.decode(Int.self))
-            ?? (try? c.decode(String.self)).flatMap { ["AGGREGATION_TEMPORALITY_DELTA": 1, "AGGREGATION_TEMPORALITY_CUMULATIVE": 2][$0] } ?? 0
+        if let raw = try? c.decode(Int.self) {
+            value = raw
+        } else if let text = try? c.decode(String.self) {
+            switch text {
+            case "AGGREGATION_TEMPORALITY_DELTA": value = 1
+            case "AGGREGATION_TEMPORALITY_CUMULATIVE": value = 2
+            default: value = 0
+            }
+        } else {
+            value = 0
+        }
     }
 }
 
@@ -363,7 +383,8 @@ struct FlexibleInt<T: FixedWidthInteger & Decodable>: Decodable, Equatable {
     let value: T
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        guard let number = (try? c.decode(T.self)) ?? (try? c.decode(String.self)).flatMap(T.init) else {
+        // Proto3 JSON encodes 64-bit integers as strings; probe String first to avoid a thrown DecodingError per data point.
+        guard let number = (try? c.decode(String.self)).flatMap(T.init) ?? (try? c.decode(T.self)) else {
             throw DecodingError.dataCorruptedError(in: c, debugDescription: "expected a \(T.self) or numeric string")
         }
         value = number

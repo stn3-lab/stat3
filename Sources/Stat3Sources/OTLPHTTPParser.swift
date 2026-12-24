@@ -113,7 +113,11 @@ enum OTLPHTTPParser {
         var headerText = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(bodyData.count)\r\n"
         for (name, value) in extraHeaders { headerText += "\(name): \(value)\r\n" }
         headerText += "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
-        return Data(headerText.utf8) + bodyData
+        var out = Data()
+        out.reserveCapacity(headerText.utf8.count + bodyData.count)
+        out.append(contentsOf: headerText.utf8)
+        out.append(bodyData)
+        return out
     }
 
     private static func parseHeader(in buffer: inout ConnectionBuffer, maxBodyBytes: Int) -> HeaderParseResult {
@@ -124,7 +128,7 @@ enum OTLPHTTPParser {
         guard headerRange.lowerBound - base <= maxHeaderBytes else { return .errorResponse(errorBytes("431 Request Header Fields Too Large")) }
         buffer.recordHeaderParsed()
         guard let headerText = String(data: data[base..<headerRange.lowerBound], encoding: .utf8) else { return .errorResponse(errorBytes("400 Bad Request")) }
-        let lines = headerText.components(separatedBy: "\r\n")
+        let lines = headerText.split(separator: "\r\n", omittingEmptySubsequences: false)
         let parts = (lines.first ?? "").split(separator: " ", omittingEmptySubsequences: false)
         guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty else { return .errorResponse(errorBytes("400 Bad Request")) }
         let httpVersion = String(parts[2])
@@ -149,7 +153,7 @@ enum OTLPHTTPParser {
         let encoding = headerValue(headers, "content-encoding")
         let mediaType = headerValue(headers, "content-type")
             .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?.trimmingCharacters(in: .whitespaces) ?? ""
-        guard ["", "identity", "gzip"].contains(encoding),
+        guard encoding.isEmpty || encoding == "identity" || encoding == "gzip",
               mediaType == "application/json" || mediaType == "application/x-protobuf" else {
             return .errorResponse(errorBytes("415 Unsupported Media Type"))
         }

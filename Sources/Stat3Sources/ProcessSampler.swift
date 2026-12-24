@@ -19,8 +19,11 @@ public actor ProcessSampler {
     }()
 
     private static let maxPidBufferCount = 65_536
-    private var previous: [Int32: Previous] = [:]
+    private var previous: [Int32: Previous] = [:], nextPrevious: [Int32: Previous] = [:]
     private var pidBuffer = [pid_t](repeating: 0, count: 4_096), nameBuffer = [CChar](repeating: 0, count: 256)
+    private var pathBuffer = [CChar](repeating: 0, count: ProcessPaths.maxExecutablePathBytes)
+    private var seenPids: Set<pid_t> = [], scratchEntries: [Entry] = []
+    private var spawnCandidates: [(index: Int, reading: Reading)] = []
     private var lastSampleAt: TimeInterval?, lastSamples: [ProcessSample]?
     private let maximumGap: TimeInterval = 10, minimumInterval: TimeInterval = 0.10
     private let uptime: @Sendable () -> TimeInterval, machNow: @Sendable () -> UInt64
@@ -39,6 +42,7 @@ public actor ProcessSampler {
     /// Drops cached per-PID baselines so the next sample re-baselines instead of computing a diluted rate across sleep/pause.
     public func resetBaselines() {
         previous.removeAll(keepingCapacity: true)
+        nextPrevious.removeAll(keepingCapacity: true)
         (lastSampleAt, lastSamples) = (nil, nil)
     }
 
@@ -49,15 +53,17 @@ public actor ProcessSampler {
         if shouldCoalesce(at: timestamp) { return lastSamples }
         guard let pidCount = readAllPids() else { return nil }
 
-        var entries: [Entry] = [], seenPids: Set<pid_t> = []
-        entries.reserveCapacity(pidCount)
-        seenPids.reserveCapacity(pidCount)
+        scratchEntries.removeAll(keepingCapacity: true)
+        seenPids.removeAll(keepingCapacity: true)
+        if scratchEntries.capacity < pidCount { scratchEntries.reserveCapacity(pidCount) }
+        if seenPids.capacity < pidCount { seenPids.reserveCapacity(pidCount) }
         for index in 0..<pidCount {
             let pid = pidBuffer[index]
             guard pid > 0, seenPids.insert(pid).inserted, let reading = reading(pid: pid) else { continue }
-            entries.append(Entry(pid: pid, name: name(of: pid, startTime: reading.startTime), reading: reading))
+            scratchEntries.append(Entry(pid: pid, name: name(of: pid, startTime: reading.startTime), reading: reading))
         }
-        return sample(now: timestamp, entries: entries)
+        defer { scratchEntries.removeAll(keepingCapacity: true) }
+        return sample(now: timestamp, entries: scratchEntries)
     }
 
     private func readAllPids() -> Int? {
@@ -84,15 +90,17 @@ public actor ProcessSampler {
 
     func sample(now: TimeInterval, entries: [Entry]) -> [ProcessSample]? {
         if shouldCoalesce(at: now) { return lastSamples }
-        var fresh: [Int32: Previous] = [:], samples: [ProcessSample] = [], spawnCandidates: [(index: Int, reading: Reading)] = []
-        fresh.reserveCapacity(entries.count)
+        nextPrevious.removeAll(keepingCapacity: true)
+        if nextPrevious.capacity < entries.count { nextPrevious.reserveCapacity(entries.count) }
+        spawnCandidates.removeAll(keepingCapacity: true)
+        var samples: [ProcessSample] = []
         samples.reserveCapacity(entries.count)
         var hadBaseline = false
 
         for entry in entries where entry.pid > 0 {
             let (pid, reading) = (entry.pid, entry.reading)
-            guard fresh[pid] == nil else { continue }
-            fresh[pid] = Previous(
+            guard nextPrevious[pid] == nil else { continue }
+            nextPrevious[pid] = Previous(
                 cpuTime: reading.cpuTime, diskRead: reading.diskRead, diskWritten: reading.diskWritten,
                 at: now, startTime: reading.startTime, name: Self.cacheableName(entry.name, pid: pid, startTime: reading.startTime)
             )
@@ -113,7 +121,9 @@ public actor ProcessSampler {
                 samples[index] = Self.makeSample(pid: existing.pid, name: existing.name, memory: existing.memoryBytes, rates: rates)
             }
         }
-        (previous, lastSampleAt, lastSamples) = (fresh, now, hadBaseline ? samples : nil)
+        swap(&previous, &nextPrevious)
+        nextPrevious.removeAll(keepingCapacity: true)
+        (lastSampleAt, lastSamples) = (now, hadBaseline ? samples : nil)
         return lastSamples
     }
 
@@ -171,7 +181,7 @@ public actor ProcessSampler {
     func name(of pid: Int32, startTime: UInt64) -> String {
         if startTime != 0, let prev = previous[pid], prev.startTime == startTime, let cached = prev.name, !cached.isEmpty { return cached }
         if let resolveName { return resolveName(pid).flatMap { $0.isEmpty ? nil : $0 } ?? Self.fallbackName(for: pid) }
-        return ProcessPaths.executableName(fromPath: ProcessPaths.executablePath(pid: pid)) ?? procName(of: pid) ?? Self.fallbackName(for: pid)
+        return ProcessPaths.executableName(pid: pid, buffer: &pathBuffer) ?? procName(of: pid) ?? Self.fallbackName(for: pid)
     }
 
     private func procName(of pid: Int32) -> String? {
@@ -201,11 +211,31 @@ public enum ProcessPaths {
 
     /// The absolute executable path, or `nil` when the process is gone or belongs to another user.
     public static func executablePath(pid: Int32) -> String? {
-        var buffer = [CChar](repeating: 0, count: maxExecutablePathBytes)
+        withUnsafeTemporaryAllocation(of: CChar.self, capacity: maxExecutablePathBytes) { buffer in
+            guard let base = buffer.baseAddress else { return nil }
+            base[0] = 0
+            let length = proc_pidpath(pid, base, UInt32(buffer.count))
+            guard length > 0 else { return nil }
+            let path = String(decoding: UnsafeRawBufferPointer(buffer).prefix(min(Int(length), buffer.count)).prefix { $0 != 0 }, as: UTF8.self)
+            return path.isEmpty ? nil : path
+        }
+    }
+
+    /// Reads the executable basename into a reusable caller buffer without allocating the full path string.
+    static func executableName(pid: Int32, buffer: inout [CChar]) -> String? {
+        buffer[0] = 0
         let length = buffer.withUnsafeMutableBufferPointer { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
         guard length > 0 else { return nil }
-        let path = String(cBuffer: buffer)
-        return path.isEmpty ? nil : path
+        return buffer.withUnsafeBytes { raw in
+            let valid = raw.prefix(min(Int(length), raw.count))
+            var end = valid.firstIndex(of: 0) ?? valid.count
+            while end > 0 && valid[end - 1] == UInt8(ascii: "/") { end -= 1 }
+            guard end > 0 else { return nil }
+            var start = end
+            while start > 0 && valid[start - 1] != UInt8(ascii: "/") { start -= 1 }
+            guard start < end else { return nil }
+            return String(decoding: valid[start..<end], as: UTF8.self)
+        }
     }
 
     /// The untruncated executable basename from a path, or `nil` when empty or root-only.

@@ -152,8 +152,8 @@ public final class NetworkDetailsSampler: Sendable {
                 if family == AF_LINK, entry.mac == nil {
                     entry.mac = Self.macAddress(from: UnsafeRawBufferPointer(start: UnsafeRawPointer(address), count: Int(address.pointee.sa_len)))
                 } else if family == AF_INET || family == AF_INET6 {
-                    let text = host(of: address), lowered = text.lowercased()
-                    if !text.isEmpty, !lowered.hasPrefix("fe80:"), !lowered.hasPrefix("169.254.") {
+                    let text = host(of: address)
+                    if !text.isEmpty, !Self.isLinkLocalAddress(text) {
                         entry.addresses.append(NetworkAddress(
                             text: text, kind: family == AF_INET ? .ipv4 : Self.ipv6Kind(of: address, interface: name, socket: flagSocket)
                         ))
@@ -171,7 +171,19 @@ public final class NetworkDetailsSampler: Sendable {
 
     /// Every `en*` / `pdp_ip*` / `utun*` / `ipsec*` / `ppp*` interface belongs in the panel, address or not.
     static func lists(name: String) -> Bool {
-        ["en", "pdp_ip", "utun", "ipsec", "ppp"].contains(where: name.hasPrefix)
+        name.hasPrefix("en") || name.hasPrefix("pdp_ip") || name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp")
+    }
+
+    private static func isLinkLocalAddress(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        if utf8.count >= 5 {
+            var it = utf8.makeIterator()
+            if let b0 = it.next(), let b1 = it.next(), let b2 = it.next(), let b3 = it.next(), let b4 = it.next(),
+               (b0 | 0x20) == 0x66 && (b1 | 0x20) == 0x65 && b2 == 0x38 && b3 == 0x30 && b4 == 0x3A {
+                return true // "fe80:"
+            }
+        }
+        return text.hasPrefix("169.254.")
     }
 
     /// `SIOCGIFAFLAG_IN6` = `_IOWR('i', 73, struct in6_ifreq)` following Darwin's `_IOC` layout.
@@ -206,9 +218,12 @@ public final class NetworkDetailsSampler: Sendable {
     }
 
     private static func host(of address: UnsafeMutablePointer<sockaddr>) -> String {
-        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        let status = getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-        return status == 0 ? String(cBuffer: host) : ""
+        withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(NI_MAXHOST)) { host in
+            guard let base = host.baseAddress else { return "" }
+            base[0] = 0
+            let status = getnameinfo(address, socklen_t(address.pointee.sa_len), base, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            return status == 0 ? String(decoding: UnsafeRawBufferPointer(host).prefix { $0 != 0 }, as: UTF8.self) : ""
+        }
     }
 
     /// IPv4 / IPv6 configuration behind each BSD interface from the dynamic store, keyed by BSD name.
@@ -282,16 +297,33 @@ public final class NetworkDetailsSampler: Sendable {
               let dataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) else { return nil }
         let link = base.loadUnaligned(as: sockaddr_dl.self), macOffset = dataOffset + Int(link.sdl_nlen)
         guard Int(link.sdl_alen) == 6, macOffset + 6 <= min(Int(link.sdl_len), raw.count) else { return nil }
-        return (0..<6).map { String(format: "%02X", raw.load(fromByteOffset: macOffset + $0, as: UInt8.self)) }.joined(separator: ":")
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 17) { out in
+            func hex(_ nibble: UInt8) -> UInt8 { nibble < 10 ? 0x30 + nibble : 0x37 + nibble }
+            for index in 0..<6 {
+                let byte = raw.load(fromByteOffset: macOffset + index, as: UInt8.self)
+                let pos = index * 3
+                out[pos] = hex(byte >> 4)
+                out[pos + 1] = hex(byte & 0x0F)
+                if index < 5 { out[pos + 2] = 0x3A }
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
     }
 
     /// CoreWLAN live radio parameters. SSID is never read (requires location permission).
     static func wifiDetails(for deviceName: String) -> NetworkWiFi? {
         guard let interface = CWWiFiClient.shared().interface(withName: deviceName), interface.powerOn() else { return nil }
         let channel = interface.wlanChannel(), rate = interface.transmitRate(), rssi = interface.rssiValue(), noise = interface.noiseMeasurement()
-        let bands: [CWChannelBand: String] = [.band2GHz: "2GHz", .band5GHz: "5GHz", .band6GHz: "6GHz"]
+        let band: String? = channel.flatMap {
+            switch $0.channelBand {
+            case .band2GHz: "2GHz"
+            case .band5GHz: "5GHz"
+            case .band6GHz: "6GHz"
+            default: nil
+            }
+        }
         return NetworkWiFi(
-            phyMode: phyModeText(interface.activePHYMode()), band: channel.flatMap { bands[$0.channelBand] },
+            phyMode: phyModeText(interface.activePHYMode()), band: band,
             transmitRateMbps: rate > 0 ? rate : nil, rssi: rssi != 0 ? rssi : nil, noise: noise != 0 ? noise : nil,
             channel: channel.map { "\($0.channelNumber)" + (widthText($0.channelWidth).map { " (\($0))" } ?? "") }
         )
@@ -313,7 +345,13 @@ public final class NetworkDetailsSampler: Sendable {
     }
 
     static func widthText(_ width: CWChannelWidth) -> String? {
-        [.width20MHz: "20 MHz", .width40MHz: "40 MHz", .width80MHz: "80 MHz", .width160MHz: "160 MHz"][width]
+        switch width {
+        case .width20MHz: "20 MHz"
+        case .width40MHz: "40 MHz"
+        case .width80MHz: "80 MHz"
+        case .width160MHz: "160 MHz"
+        default: nil
+        }
     }
 
     /// Current location's user-facing name from `CurrentSet` → `Sets[<id>].UserDefinedName`.

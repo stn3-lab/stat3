@@ -100,12 +100,27 @@ public final class FrequencySampler {
 
     public init() throws {
         let base = try IOReportLibrary.loadBaseSymbols()
+        let subGroupFn = IOReportLibrary.symbol("IOReportChannelGetSubGroup", as: IOReportLibrary.ChannelStringFn.self)
         channelName = base.channelName
-        channelSubGroup = IOReportLibrary.symbol("IOReportChannelGetSubGroup", as: IOReportLibrary.ChannelStringFn.self)
+        channelSubGroup = subGroupFn
         stateCount = try IOReportLibrary.requireSymbol("IOReportStateGetCount", as: IOReportLibrary.StateCountFn.self)
         stateName = IOReportLibrary.symbol("IOReportStateGetNameForIndex", as: IOReportLibrary.StateNameFn.self)
         stateResidency = try IOReportLibrary.requireSymbol("IOReportStateGetResidency", as: IOReportLibrary.IndexedInt64Fn.self)
-        subscriptions = try Self.collectSubscriptions(groups: ["CPU Stats", "GPU Stats"], subscribe: base.subscribe(inGroup:))
+        subscriptions = try Self.collectSubscriptions(groups: ["CPU Stats", "GPU Stats"]) { group in
+            guard let channels = base.copyChannels(inGroup: group) else { return .failure(.channels) }
+            var relevant: [NSDictionary] = []
+            _ = IOReportLibrary.forEachChannel(in: channels) { channel in
+                guard let name = base.name(of: channel) else { return }
+                let subgroup = IOReportLibrary.string(subGroupFn, channel) ?? ""
+                if Self.classifyChannel(subgroup: subgroup, name: name) != nil {
+                    relevant.append(channel as NSDictionary)
+                }
+            }
+            if !relevant.isEmpty, let filtered = base.subscribe(template: channels, channels: relevant) {
+                return .success(filtered)
+            }
+            return base.subscribe(to: channels).map(Result.success) ?? .failure(.subscription)
+        }
         tables = Self.readDVFSTables()
     }
 
@@ -263,6 +278,7 @@ public final class FrequencySampler {
 
     private func readResidencies() -> [ChannelResidency]? {
         var channels: [ChannelResidency] = []
+        if !activeIndicesCache.isEmpty { channels.reserveCapacity(activeIndicesCache.count) }
         for subscription in subscriptions {
             _ = subscription.forEachSampleChannel { channel in
                 guard let name = IOReportLibrary.string(channelName, channel) else { return }

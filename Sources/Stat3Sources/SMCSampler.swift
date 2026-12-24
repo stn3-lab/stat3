@@ -35,7 +35,30 @@ private struct SMCKeyData {
 
 /// Unprivileged `AppleSMC` reader; caches key types/sizes and enumerated keys for the process lifetime.
 public final class SMCReader {
-    private var connection: io_connect_t = 0, cachedKeys: [String]?, cachedKeyInfo: [String: (type: String, size: UInt32)] = [:]
+    private enum ValueType {
+        case flt, sp78, fpe2, ui8, ui16, ui32, si8, si16, other
+
+        init(rawType: String) {
+            var trimmed = rawType[...]
+            while trimmed.first == " " { trimmed = trimmed.dropFirst() }
+            while trimmed.last == " " { trimmed = trimmed.dropLast() }
+            switch trimmed {
+            case "flt": self = .flt
+            case "sp78": self = .sp78
+            case "fpe2": self = .fpe2
+            case "ui8": self = .ui8
+            case "ui16": self = .ui16
+            case "ui32": self = .ui32
+            case "si8": self = .si8
+            case "si16": self = .si16
+            default: self = .other
+            }
+        }
+    }
+
+    private struct KeyInfo { let code: UInt32, type: String, valueType: ValueType, size: UInt32 }
+
+    private var connection: io_connect_t = 0, cachedKeys: [String]?, cachedKeyInfo: [String: KeyInfo] = [:]
     private static let expectedSize = 80
     public static var structSize: Int { MemoryLayout<SMCKeyData>.stride }
 
@@ -51,19 +74,28 @@ public final class SMCReader {
 
     deinit { if connection != 0 { IOServiceClose(connection) } }
 
+    private func resolveKeyInfo(_ key: String) -> KeyInfo? {
+        if let cached = cachedKeyInfo[key] { return cached }
+        guard let code = Self.fourCharCode(key),
+              let output = callSMC(key: code, data8: cmdReadKeyInfo),
+              output.keyInfo.dataSize > 0, output.keyInfo.dataSize <= 32 else { return nil }
+        let type = Self.fourCharString(output.keyInfo.dataType)
+        let info = KeyInfo(code: code, type: type, valueType: ValueType(rawType: type), size: output.keyInfo.dataSize)
+        cachedKeyInfo[key] = info
+        return info
+    }
+
     public func read(_ key: String) -> (type: String, bytes: [UInt8])? {
-        guard let code = Self.fourCharCode(key) else { return nil }
-        let info: (type: String, size: UInt32)
-        if let cached = cachedKeyInfo[key] {
-            info = cached
-        } else {
-            guard let output = callSMC(key: code, data8: cmdReadKeyInfo),
-                  output.keyInfo.dataSize > 0, output.keyInfo.dataSize <= 32 else { return nil }
-            info = (Self.fourCharString(output.keyInfo.dataType), output.keyInfo.dataSize)
-            cachedKeyInfo[key] = info
-        }
-        guard var readOutput = callSMC(key: code, dataSize: info.size, data8: cmdReadBytes) else { return nil }
+        guard let info = resolveKeyInfo(key),
+              var readOutput = callSMC(key: info.code, dataSize: info.size, data8: cmdReadBytes) else { return nil }
         return (info.type, withUnsafeBytes(of: &readOutput.bytes) { Array($0.prefix(Int(info.size))) })
+    }
+
+    /// Reads and decodes a numeric SMC key directly from the stack reply without `[UInt8]` heap allocation.
+    func readDouble(_ key: String) -> Double? {
+        guard let info = resolveKeyInfo(key),
+              var readOutput = callSMC(key: info.code, dataSize: info.size, data8: cmdReadBytes) else { return nil }
+        return withUnsafeBytes(of: &readOutput.bytes) { Self.decode($0, count: Int(info.size), valueType: info.valueType) }
     }
 
     /// Enumerates every key name. The SMC is index based: ask `#KEY` for the count, then read the
@@ -82,27 +114,35 @@ public final class SMCReader {
     }
 
     public static func decode(_ bytes: [UInt8], type: String) -> Double? {
-        switch type.trimmingCharacters(in: .whitespaces) {
-        case "flt":
-            guard bytes.count >= 4 else { return nil }
-            let bits = UInt32(littleEndian: bytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) })
+        bytes.withUnsafeBytes { decode($0, count: bytes.count, valueType: ValueType(rawType: type)) }
+    }
+
+    private static func decode(_ raw: UnsafeRawBufferPointer, count: Int, valueType: ValueType) -> Double? {
+        switch valueType {
+        case .flt:
+            guard count >= 4 else { return nil }
+            let bits = UInt32(littleEndian: raw.loadUnaligned(as: UInt32.self))
             let value = Double(Float(bitPattern: bits))
             return value.isFinite ? value : nil
-        case "sp78": return bigEndian(bytes, as: UInt16.self).map { Double(Int16(bitPattern: $0)) / 256 }
-        case "fpe2": return bigEndian(bytes, as: UInt16.self).map { Double($0) / 4 }
-        case "ui8":  return bytes.first.map(Double.init)
-        case "ui16": return bigEndian(bytes, as: UInt16.self).map(Double.init)
-        case "ui32": return bigEndian(bytes, as: UInt32.self).map(Double.init)
-        case "si8":  return bytes.first.map { Double(Int8(bitPattern: $0)) }
-        case "si16": return bigEndian(bytes, as: UInt16.self).map { Double(Int16(bitPattern: $0)) }
-        default: return nil
+        case .sp78: return bigEndian(raw, count: count, as: UInt16.self).map { Double(Int16(bitPattern: $0)) / 256 }
+        case .fpe2: return bigEndian(raw, count: count, as: UInt16.self).map { Double($0) / 4 }
+        case .ui8:  return count >= 1 ? Double(raw[0]) : nil
+        case .ui16: return bigEndian(raw, count: count, as: UInt16.self).map(Double.init)
+        case .ui32: return bigEndian(raw, count: count, as: UInt32.self).map(Double.init)
+        case .si8:  return count >= 1 ? Double(Int8(bitPattern: raw[0])) : nil
+        case .si16: return bigEndian(raw, count: count, as: UInt16.self).map { Double(Int16(bitPattern: $0)) }
+        case .other: return nil
         }
     }
 
     private static func bigEndian<T: UnsignedInteger & FixedWidthInteger>(_ bytes: [UInt8], as _: T.Type = T.self) -> T? {
+        bytes.withUnsafeBytes { bigEndian($0, count: bytes.count, as: T.self) }
+    }
+
+    private static func bigEndian<T: UnsignedInteger & FixedWidthInteger>(_ raw: UnsafeRawBufferPointer, count: Int, as _: T.Type = T.self) -> T? {
         let width = MemoryLayout<T>.size
-        guard bytes.count >= width else { return nil }
-        return bytes.prefix(width).reduce(T.zero) { ($0 << 8) | T($1) }
+        guard count >= width else { return nil }
+        return T(bigEndian: raw.loadUnaligned(as: T.self))
     }
 
     private func callSMC(key: UInt32 = 0, dataSize: UInt32 = 0, data8: UInt8, data32: UInt32 = 0) -> SMCKeyData? {
@@ -119,8 +159,10 @@ public final class SMCReader {
     static func isValidResponse(status: kern_return_t, result: UInt8, outputSize: Int) -> Bool { status == KERN_SUCCESS && result == 0 && outputSize == expectedSize }
     private static func fourCharCode(_ text: String) -> UInt32? { text.utf8.count == 4 ? text.utf8.reduce(0) { $0 << 8 | UInt32($1) } : nil }
     private static func fourCharString(_ code: UInt32) -> String {
-        let bytes = [24, 16, 8, 0].map { UInt8((code >> $0) & 0xFF) }
-        return bytes.allSatisfy({ $0 >= 32 && $0 < 127 }) ? (String(bytes: bytes, encoding: .ascii) ?? "") : ""
+        let b0 = UInt8((code >> 24) & 0xFF), b1 = UInt8((code >> 16) & 0xFF), b2 = UInt8((code >> 8) & 0xFF), b3 = UInt8(code & 0xFF)
+        guard b0 >= 32, b0 < 127, b1 >= 32, b1 < 127, b2 >= 32, b2 < 127, b3 >= 32, b3 < 127 else { return "" }
+        var bytes = (b0, b1, b2, b3)
+        return withUnsafeBytes(of: &bytes) { String(decoding: $0, as: UTF8.self) }
     }
 }
 
@@ -133,7 +175,14 @@ public struct SensorReading: Equatable, Sendable {
 
 protocol SMCReading {
     func read(_ key: String) -> (type: String, bytes: [UInt8])?
+    func readDouble(_ key: String) -> Double?
     func allKeys() -> [String]
+}
+
+extension SMCReading {
+    func readDouble(_ key: String) -> Double? {
+        read(key).flatMap { SMCReader.decode($0.bytes, type: $0.type) }
+    }
 }
 
 extension SMCReader: SMCReading {}
@@ -169,6 +218,8 @@ public struct ThermalSnapshot: Equatable, Sendable {
 public final class ThermalSampler {
     static let maxFanCount = 16
     private static let validTemperatureRange: ClosedRange<Double> = 10...120
+    private static let fanActualKeys = (0..<maxFanCount).map { "F\(String($0, radix: 16, uppercase: true))Ac" }
+    private static let fanMaxKeys = (0..<maxFanCount).map { "F\(String($0, radix: 16, uppercase: true))Mx" }
 
     private let smc: (any SMCReading)?
     private var cachedTemperatureKeys: [String]?
@@ -187,18 +238,25 @@ public final class ThermalSampler {
 
     public func sample() -> ThermalSnapshot? {
         guard let smc else { return nil }
-        var cpu: [Double] = [], gpu: [Double] = [], readings: [SensorReading] = []
+        var cpuSum = 0.0, cpuCount = 0, gpuSum = 0.0, gpuCount = 0, hasAnyTemperature = false
+        var readings: [SensorReading] = []
+        readings.reserveCapacity(nameTable?.count ?? cachedTemperatureKeys?.count ?? 0)
 
         func readNumber(_ key: String) -> Double? {
-            smc.read(key).flatMap { SMCReader.decode($0.bytes, type: $0.type) }.flatMap { $0.isFinite ? $0 : nil }
+            smc.readDouble(key).flatMap { $0.isFinite ? $0 : nil }
         }
         func readTemperature(_ key: String) -> Double? { readNumber(key).flatMap { Self.validTemperatureRange.contains($0) ? $0 : nil } }
         func recordSensor(key: String, name: String, celsius: Double?) {
             readings.append(SensorReading(key: key, name: name, celsius: celsius))
             guard let celsius else { return }
+            hasAnyTemperature = true
             switch key.dropFirst().first {
-            case "p", "e": cpu.append(celsius)
-            case "g": gpu.append(celsius)
+            case "p", "e":
+                cpuSum += celsius
+                cpuCount += 1
+            case "g":
+                gpuSum += celsius
+                gpuCount += 1
             default: break
             }
         }
@@ -215,15 +273,17 @@ public final class ThermalSampler {
 
         let fanCount = readNumber("FNum").flatMap(Self.clampedFanCount)
         let fans: [FanReading] = (0..<(fanCount ?? 0)).compactMap { index in
-            let slot = String(index, radix: 16, uppercase: true)
-            guard let rpm = readNumber("F\(slot)Ac"), rpm >= 0 else { return nil }
-            let maxRPM = cachedFanMaxRPMs[index] ?? readNumber("F\(slot)Mx").flatMap { $0 > 0 ? $0 : nil }
+            guard let rpm = readNumber(Self.fanActualKeys[index]), rpm >= 0 else { return nil }
+            let maxRPM = cachedFanMaxRPMs[index] ?? readNumber(Self.fanMaxKeys[index]).flatMap { $0 > 0 ? $0 : nil }
             if let maxRPM { cachedFanMaxRPMs[index] = maxRPM }
             return FanReading(index: index, rpm: rpm, maxRPM: maxRPM)
         }
-        func mean(_ values: [Double]) -> Double? { values.isEmpty ? nil : values.reduce(0, +) / Double(values.count) }
-        guard !cpu.isEmpty || !gpu.isEmpty || !fans.isEmpty || readings.contains(where: { $0.celsius != nil }) || fanCount == 0 else { return nil }
-        return ThermalSnapshot(cpuCelsius: mean(cpu), gpuCelsius: mean(gpu), fanCount: fanCount, fans: fans, sensors: readings)
+        guard cpuCount > 0 || gpuCount > 0 || !fans.isEmpty || hasAnyTemperature || fanCount == 0 else { return nil }
+        return ThermalSnapshot(
+            cpuCelsius: cpuCount > 0 ? cpuSum / Double(cpuCount) : nil,
+            gpuCelsius: gpuCount > 0 ? gpuSum / Double(gpuCount) : nil,
+            fanCount: fanCount, fans: fans, sensors: readings
+        )
     }
 
     static func clampedFanCount(_ raw: Double) -> Int? { raw.isFinite ? Int(min(Double(maxFanCount), max(0, raw))) : nil }

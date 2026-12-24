@@ -150,22 +150,24 @@ enum OTLPTestSupport {
 
     static func decodePartialSuccessResponse(_ data: Data) throws -> (rejectedDataPoints: Int64, errorMessage: String)? {
         guard !data.isEmpty else { return nil }
-        var reader = ProtobufReader(data: data, cursor: data.startIndex), result: (Int64, String)?
-        try reader.forEachField { reader, field, wireType in
-            guard field == 1, wireType == 2 else { throw OTLPProtobufError.invalidTag }
-            result = try reader.readSubmessage(field: field, wireType: wireType) { sub in
-                var rejected: Int64 = 0, message = ""
-                try sub.forEachField { sub, f, w in
-                    switch f {
-                    case 1: rejected = Int64(bitPattern: try sub.readVarint(field: f, wireType: w))
-                    case 2: message = try sub.readString(field: f, wireType: w)
-                    default: throw OTLPProtobufError.unexpectedWireType(field: f, wireType: w)
+        return try ProtobufReader.withReader(for: data) { reader in
+            var result: (Int64, String)?
+            try reader.forEachField { reader, field, wireType in
+                guard field == 1, wireType == 2 else { throw OTLPProtobufError.invalidTag }
+                result = try reader.readSubmessage(field: field, wireType: wireType) { sub in
+                    var rejected: Int64 = 0, message = ""
+                    try sub.forEachField { sub, f, w in
+                        switch f {
+                        case 1: rejected = Int64(bitPattern: try sub.readVarint(field: f, wireType: w))
+                        case 2: message = try sub.readString(field: f, wireType: w)
+                        default: throw OTLPProtobufError.unexpectedWireType(field: f, wireType: w)
+                        }
                     }
+                    return (rejected, message)
                 }
-                return (rejected, message)
             }
+            return result
         }
-        return result
     }
 
     static func crc32(_ input: Data) -> UInt32 {

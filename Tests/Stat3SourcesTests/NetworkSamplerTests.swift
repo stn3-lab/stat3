@@ -230,6 +230,45 @@ final class NetworkSamplerTests: XCTestCase {
         XCTAssertEqual([totals.received, totals.sent, totals.perInterface["en0"]?.received, totals.perInterface["en0"]?.sent], [12_345, 6_789, 12_345, 6_789])
     }
 
+    func testParseRoutingTotalsUsesInlineSockaddrDLAndSkipsNonPhysicalInterfaces() throws {
+        let dataOffset = try XCTUnwrap(MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data))
+        let dlMinSize = MemoryLayout<sockaddr_dl>.size
+        let hdrSize = MemoryLayout<if_msghdr2>.size
+
+        func appendIFInfo2(to buffer: inout [UInt8], index: UInt16, name: String, rx: UInt64, tx: UInt64) {
+            let nameBytes = Array(name.utf8)
+            let dlSize = max(dlMinSize, dataOffset + nameBytes.count)
+            let msgLen = hdrSize + dlSize
+            var info = if_msghdr2()
+            (info.ifm_msglen, info.ifm_type, info.ifm_index, info.ifm_addrs) = (UInt16(msgLen), UInt8(RTM_IFINFO2), index, RTA_IFP)
+            (info.ifm_data.ifi_ibytes, info.ifm_data.ifi_obytes) = (rx, tx)
+            withUnsafeBytes(of: &info) { buffer.append(contentsOf: $0) }
+            var dlBytes = [UInt8](repeating: 0, count: dlSize), dl = sockaddr_dl()
+            (dl.sdl_len, dl.sdl_family, dl.sdl_nlen) = (UInt8(dlSize), UInt8(AF_LINK), UInt8(nameBytes.count))
+            withUnsafeBytes(of: &dl) { dlBytes.replaceSubrange(0..<min($0.count, dlSize), with: $0.prefix(dlSize)) }
+            dlBytes.replaceSubrange(dataOffset..<(dataOffset + nameBytes.count), with: nameBytes)
+            buffer.append(contentsOf: dlBytes)
+        }
+
+        var buffer: [UInt8] = []
+        appendIFInfo2(to: &buffer, index: 1, name: "lo0", rx: 99_999, tx: 99_999)
+        appendIFInfo2(to: &buffer, index: 2, name: "utun0", rx: 88_888, tx: 88_888)
+        appendIFInfo2(to: &buffer, index: 3, name: "en0", rx: 4_000, tx: 1_500)
+        appendIFInfo2(to: &buffer, index: 4, name: "pdp_ip0", rx: 500, tx: 250)
+
+        var fallbackCalls = 0
+        let totals = try XCTUnwrap(buffer.withUnsafeBytes {
+            NetworkSampler.parseRoutingTotals(from: $0) { _ in
+                fallbackCalls += 1
+                return nil
+            }
+        })
+        XCTAssertEqual(fallbackCalls, 0, "inline sockaddr_dl should avoid if_indextoname fallback")
+        XCTAssertEqual(totals.received, 4_500)
+        XCTAssertEqual(totals.sent, 1_750)
+        XCTAssertEqual(Set(totals.perInterface.keys), ["en0", "pdp_ip0"])
+    }
+
     func testMacAddressHandlesUnalignedSockaddrDLAndRejectsTruncatedBounds() throws {
         let dataOffset = try XCTUnwrap(MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data))
         let minSize = MemoryLayout<sockaddr_dl>.size

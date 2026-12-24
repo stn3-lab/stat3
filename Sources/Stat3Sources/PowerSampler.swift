@@ -62,16 +62,27 @@ public final class PowerSampler {
 
         guard let energyChannels = base.copyChannels(inGroup: "Energy Model") else { throw Unavailable.channels }
         let clpcChannels = Self.clpcChannels()
-        var allEnergy: [NSDictionary] = [], dramOnly: [NSDictionary] = []
+        var allEnergy: [NSDictionary] = [], relevantEnergy: [NSDictionary] = [], dramOnly: [NSDictionary] = []
         guard IOReportLibrary.forEachChannel(in: energyChannels, { channel in
             let dict = channel as NSDictionary
             allEnergy.append(dict)
-            if IOReportLibrary.stripDiePrefix(base.name(of: channel) ?? "").hasPrefix("DRAM") { dramOnly.append(dict) }
+            if let rawName = base.name(of: channel) {
+                let normalized = IOReportLibrary.stripDiePrefix(rawName)
+                if normalized.hasPrefix("DRAM") {
+                    dramOnly.append(dict)
+                    relevantEnergy.append(dict)
+                } else if normalized == "GPU Energy" || normalized == "ANE" || Self.isCPUChannel(normalized) {
+                    relevantEnergy.append(dict)
+                }
+            }
         }) else { throw Unavailable.channels }
 
         // Prefer CLPC counters on macOS 27+, falling back to Energy Model if the subscription is rejected.
         let clpcResult = clpcChannels.isEmpty ? nil : base.subscribe(template: energyChannels, channels: dramOnly + clpcChannels)
-        guard let subscription = clpcResult ?? base.subscribe(template: energyChannels, channels: allEnergy) else {
+        let preferredEnergy = relevantEnergy.isEmpty ? allEnergy : relevantEnergy
+        guard let subscription = clpcResult
+                ?? base.subscribe(template: energyChannels, channels: preferredEnergy)
+                ?? (relevantEnergy.isEmpty ? nil : base.subscribe(template: energyChannels, channels: allEnergy)) else {
             throw Unavailable.subscription
         }
         self.uptime = { ProcessInfo.processInfo.systemUptime }
@@ -79,8 +90,8 @@ public final class PowerSampler {
             var counters: [ChannelKey: Double] = [:]
             guard subscription.forEachSampleChannel({ channel in
                 guard let name = base.name(of: channel),
-                      let unit = IOReportLibrary.string(channelUnit, channel)?.lowercased(),
-                      let scale = Self.unitScales[unit] else { return }
+                      let unit = IOReportLibrary.string(channelUnit, channel),
+                      let scale = Self.unitScale(for: unit) else { return }
                 let key = ChannelKey(group: IOReportLibrary.string(channelGroup, channel) ?? "", name: name)
                 counters[key, default: 0] += Double(integerValue(channel, 0)) * scale
             }) else { return nil }
@@ -105,23 +116,49 @@ public final class PowerSampler {
         return Self.computeSnapshot(previous: step.previous, current: step.current, interval: step.interval)
     }
 
+    private static func unitScale(for unit: String) -> Double? {
+        switch unit {
+        case "mJ", "mj", "MJ": 1
+        case "uJ", "uj", "UJ": 1e-3
+        case "nJ", "nj", "NJ": 1e-6
+        case "J", "j": 1e3
+        default: unitScales[unit.lowercased()]
+        }
+    }
+
     static func computeSnapshot(
         previous previousCounters: [ChannelKey: Double], current counters: [ChannelKey: Double], interval: TimeInterval
     ) -> PowerSnapshot? {
         guard interval > 0.2 else { return nil }
-        func selectKeys(clpc: String, legacy: (String) -> Bool) -> [ChannelKey] {
-            let preferred = counters.keys.filter { $0.group == "CLPC" && IOReportLibrary.stripDiePrefix($0.name) == clpc }
-            return preferred.isEmpty
-                ? counters.keys.filter { $0.group == "Energy Model" && legacy(IOReportLibrary.stripDiePrefix($0.name)) }
-                : preferred
+        var clpcCPU: [ChannelKey] = [], legacyCPU: [ChannelKey] = []
+        var clpcGPU: [ChannelKey] = [], legacyGPU: [ChannelKey] = []
+        var clpcANE: [ChannelKey] = [], legacyANE: [ChannelKey] = []
+        var ramKeys: [ChannelKey] = []
+
+        for key in counters.keys {
+            if key.group == "CLPC" {
+                switch IOReportLibrary.stripDiePrefix(key.name) {
+                case "CPU Energy": clpcCPU.append(key)
+                case "GPU Energy": clpcGPU.append(key)
+                case "ANE": clpcANE.append(key)
+                default: break
+                }
+            } else if key.group == "Energy Model" {
+                let normalized = IOReportLibrary.stripDiePrefix(key.name)
+                if normalized == "GPU Energy" { legacyGPU.append(key) }
+                else if normalized == "ANE" { legacyANE.append(key) }
+                else if normalized.hasPrefix("DRAM") { ramKeys.append(key) }
+                else if isCPUChannel(normalized) { legacyCPU.append(key) }
+            }
         }
 
-        let cpuKeys = selectKeys(clpc: "CPU Energy", legacy: isCPUChannel)
-        let gpuKeys = selectKeys(clpc: "GPU Energy") { $0 == "GPU Energy" }
-        let aneKeys = selectKeys(clpc: "ANE") { $0 == "ANE" }
-        let ramKeys = counters.keys.filter { $0.group == "Energy Model" && IOReportLibrary.stripDiePrefix($0.name).hasPrefix("DRAM") }
-        let used = cpuKeys + gpuKeys + aneKeys + ramKeys
-        guard !used.isEmpty, used.contains(where: { counters[$0] != previousCounters[$0] }) else { return nil }
+        let cpuKeys = clpcCPU.isEmpty ? legacyCPU : clpcCPU
+        let gpuKeys = clpcGPU.isEmpty ? legacyGPU : clpcGPU
+        let aneKeys = clpcANE.isEmpty ? legacyANE : clpcANE
+        guard !cpuKeys.isEmpty || !gpuKeys.isEmpty || !aneKeys.isEmpty || !ramKeys.isEmpty else { return nil }
+
+        func anyChanged(_ keys: [ChannelKey]) -> Bool { keys.contains { counters[$0] != previousCounters[$0] } }
+        guard anyChanged(cpuKeys) || anyChanged(gpuKeys) || anyChanged(aneKeys) || anyChanged(ramKeys) else { return nil }
 
         func watts(_ keys: [ChannelKey]) -> Double? {
             guard !keys.isEmpty else { return nil }

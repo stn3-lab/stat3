@@ -442,4 +442,108 @@ final class OTLPProtobufTests: XCTestCase {
         XCTAssertEqual(try T.descriptor("custom.oneof.replaced", in: batch).instrument, .sum)
         XCTAssertEqual(batch.unavailable[T.otlpID("custom.split.hist")], .unsupported)
     }
+
+    func testHighVolumeOTLPBatchIngestThroughHTTPParserAndDecoders() throws {
+        let metricCount = 10, seriesPerMetric = 10, pointsPerSeries = 10
+        let expectedPoints = metricCount * seriesPerMetric * pointsPerSeries
+        let expectedSeries = metricCount * seriesPerMetric
+
+        let jsonMetrics: [String] = (0..<metricCount).map { metricIndex in
+            var points: [String] = []
+            points.reserveCapacity(seriesPerMetric * pointsPerSeries)
+            for seriesIndex in 0..<seriesPerMetric {
+                let attrs = [T.jsonAttr("slot", string: "s\(seriesIndex)")]
+                for pointIndex in 0..<pointsPerSeries {
+                    let offset = UInt64(pointIndex * 5 + seriesIndex)
+                    let value = Double(metricIndex * 100 + seriesIndex * 10 + pointIndex) + 0.5
+                    points.append(T.jsonPoint(time: T.ts(offset), double: String(value), attrs: attrs))
+                }
+            }
+            return T.jsonGauge("custom.scale.m\(metricIndex)", points: points)
+        }
+        let jsonBody = T.jsonMetricsData(jsonMetrics, resource: T.jsonResource([T.jsonAttr("service.name", string: "scale-bench")]))
+
+        let pbBody = ProtobufTestWriter.request(resource: { $0.stringAttr(1, "service.name", "scale-bench") }) { sm in
+            for metricIndex in 0..<metricCount {
+                sm.gaugeMetric("custom.scale.m\(metricIndex)") { gauge in
+                    for seriesIndex in 0..<seriesPerMetric {
+                        let attrs = [("slot", "s\(seriesIndex)")]
+                        for pointIndex in 0..<pointsPerSeries {
+                            let offset = UInt64(pointIndex * 5 + seriesIndex)
+                            let value = Double(metricIndex * 100 + seriesIndex * 10 + pointIndex) + 0.5
+                            gauge.dataPoint(time: T.tsNanos(offset), double: value, attrs: attrs)
+                        }
+                    }
+                }
+            }
+        }
+
+        func ingestIncrementally(
+            rawRequest: Data, chunkSize: Int = 1_024, maxBodyBytes: Int = 1_048_576
+        ) throws -> (request: OTLPHTTPRequest, headerParseCount: Int) {
+            var buffer = ConnectionBuffer()
+            var offset = rawRequest.startIndex
+            var parsed: OTLPHTTPRequest?
+            while offset < rawRequest.endIndex {
+                let next = rawRequest.index(offset, offsetBy: min(chunkSize, rawRequest.distance(from: offset, to: rawRequest.endIndex)))
+                buffer.data.append(rawRequest[offset..<next])
+                offset = next
+                switch OTLPHTTPParser.parse(&buffer, maxBodyBytes: maxBodyBytes) {
+                case .incomplete: break
+                case .request(let req):
+                    XCTAssertNil(parsed, "expected exactly one parsed HTTP request")
+                    parsed = req
+                case .sendContinue, .errorResponse:
+                    XCTFail("unexpected HTTP parse result while feeding valid high-volume request")
+                }
+            }
+            return (try XCTUnwrap(parsed), buffer.headerParseCount)
+        }
+
+        let jsonRequest = T.httpRequest(
+            port: 4_318, contentType: "application/json",
+            headers: ["Content-Length: \(jsonBody.count)"], body: jsonBody
+        )
+        let pbRequest = T.httpRequest(
+            port: 4_318, contentType: "application/x-protobuf",
+            headers: ["Content-Length: \(pbBody.count)"], body: pbBody
+        )
+        let pbChunkedRequest = T.httpRequest(
+            port: 4_318, contentType: "application/x-protobuf",
+            headers: ["Transfer-Encoding: chunked"], body: T.encodeChunked(pbBody, chunkSize: 1_536)
+        )
+
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        let parsedJSON = try ingestIncrementally(rawRequest: jsonRequest)
+        let jsonOutcome = try OTLPMetricsDecoder.decodeOutcome(parsedJSON.request.rawBody, now: T.fixedNow)
+
+        let parsedPB = try ingestIncrementally(rawRequest: pbRequest)
+        let pbOutcome = try OTLPMetricsDecoder.decodeProtobufOutcome(parsedPB.request.rawBody, now: T.fixedNow)
+
+        let parsedPBChunked = try ingestIncrementally(rawRequest: pbChunkedRequest)
+        let pbChunkedOutcome = try OTLPMetricsDecoder.decodeProtobufOutcome(parsedPBChunked.request.rawBody, now: T.fixedNow)
+
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertLessThan(elapsed, .seconds(1), "1,000-point JSON + protobuf + chunked OTLP ingest took \(elapsed)")
+
+        for (label, headerParses, outcome) in [
+            ("json", parsedJSON.headerParseCount, jsonOutcome),
+            ("protobuf", parsedPB.headerParseCount, pbOutcome),
+            ("protobuf-chunked", parsedPBChunked.headerParseCount, pbChunkedOutcome),
+        ] {
+            XCTAssertEqual(headerParses, 1, "\(label) must parse HTTP headers exactly once across incremental chunks")
+            XCTAssertEqual(outcome.batch.samples.count, expectedPoints, "\(label) point count mismatch")
+            XCTAssertEqual(outcome.rejectedDataPoints, 0, "\(label) unexpected rejections: \(outcome.errorMessage ?? "")")
+            XCTAssertTrue(outcome.batch.unavailable.isEmpty, "\(label) unexpected unavailable entries")
+            XCTAssertEqual(outcome.batch.descriptors.count, metricCount, "\(label) descriptor count mismatch")
+            XCTAssertEqual(Set(outcome.batch.samples.map(\.series)).count, expectedSeries, "\(label) unique series count mismatch")
+        }
+
+        XCTAssertEqual(jsonOutcome.batch.samples.map(\.series), pbOutcome.batch.samples.map(\.series))
+        XCTAssertEqual(jsonOutcome.batch.samples.map(\.value), pbOutcome.batch.samples.map(\.value))
+        XCTAssertEqual(jsonOutcome.batch.samples.map(\.timestamp), pbOutcome.batch.samples.map(\.timestamp))
+        XCTAssertEqual(pbOutcome.batch.samples.map(\.value), pbChunkedOutcome.batch.samples.map(\.value))
+    }
 }

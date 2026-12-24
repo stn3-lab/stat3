@@ -1,3 +1,4 @@
+import os
 import XCTest
 import Stat3Model
 @testable import Stat3Store
@@ -759,5 +760,115 @@ final class MetricStoreTests: XCTestCase {
         store.close()
         XCTAssertEqual(S.walBytes(for: url), 0)
         XCTAssertThrowsError(try store.latest(for: cpuKey)) { XCTAssertEqual($0 as? StoreError, .closed) }
+    }
+
+    func testSustainedConcurrentReadersDuringMultiBatchWriteAndMaintenanceCycles() async throws {
+        let (url, cpu, _) = try S.persistedCPUFixture("stat3-sustained-rw-maintain", in: self)
+        let store = try S.openStore(at: url)
+        defer { store.close() }
+
+        let seriesCount = 5, batches = 20, pointsPerSeriesPerBatch = 5
+        let baseTS: TimeInterval = 60_000_000, stepSeconds: TimeInterval = 10
+        let keys: [SeriesKey] = (0..<seriesCount).map {
+            SeriesKey(metric: cpu.identity, attributes: ["core": "\($0)"])
+        }
+        let policy = RetentionPolicy(rawWindow: 600, minuteWindow: 86_400, hourWindow: 7 * 86_400, rawToMinuteDelay: 120, minuteToHourDelay: 7_200)
+
+        // Seed one initial point per series so concurrent readers always observe valid series metadata immediately.
+        let seedSamples = try (0..<seriesCount).map { idx in
+            try S.sample(cpu, Double(idx) * 0.01, at: baseTS, attributes: ["core": "\(idx)"])
+        }
+        try S.write(store, descriptor: cpu, samples: seedSamples, interval: stepSeconds)
+
+        let writerDone = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        let readerIterations: [Int] = try await withThrowingTaskGroup(of: Int.self) { group in
+            // Writer + periodic maintenance task.
+            group.addTask {
+                defer { writerDone.withLock { $0 = true } }
+                for batchIndex in 0..<batches {
+                    var samples: [Sample] = []
+                    samples.reserveCapacity(seriesCount * pointsPerSeriesPerBatch)
+                    var intervals: [SeriesKey: TimeInterval] = [:]
+                    for pointInBatch in 0..<pointsPerSeriesPerBatch {
+                        let globalStep = batchIndex * pointsPerSeriesPerBatch + pointInBatch + 1
+                        let ts = baseTS + Double(globalStep) * stepSeconds
+                        for seriesIndex in 0..<seriesCount {
+                            let val = Double(globalStep) + Double(seriesIndex) * 0.1
+                            let sample = try S.sample(cpu, val, at: ts, attributes: ["core": "\(seriesIndex)"])
+                            samples.append(sample)
+                            intervals[sample.series] = stepSeconds
+                        }
+                    }
+                    try store.write(SampleBatch(descriptors: [cpu], samples: samples, expectedIntervals: intervals))
+                    if (batchIndex + 1).isMultiple(of: 4) {
+                        let currentMaxTS = baseTS + Double((batchIndex + 1) * pointsPerSeriesPerBatch) * stepSeconds
+                        _ = try store.maintain(now: S.date(currentMaxTS), policy: policy)
+                    }
+                }
+                return 0
+            }
+
+            // Two sustained concurrent reader tasks exercising all read APIs across writes & maintenance.
+            for readerIndex in 0..<2 {
+                group.addTask {
+                    var lastObservedTS = [TimeInterval](repeating: baseTS, count: seriesCount)
+                    var iterations = 0
+                    while !writerDone.withLock({ $0 }) || iterations < 25 {
+                        let targetIdx = (iterations + readerIndex) % seriesCount
+                        let key = keys[targetIdx]
+                        let latest = try XCTUnwrap(store.latest(for: key))
+                        let observedTS = latest.point.timestamp.timeIntervalSince1970
+                        XCTAssertGreaterThanOrEqual(observedTS, lastObservedTS[targetIdx], "latest timestamp must not regress")
+                        lastObservedTS[targetIdx] = observedTS
+
+                        let rawPoints = try store.series(for: key, from: S.date(baseTS), to: S.date(baseTS + 5_000), resolution: .raw)
+                        XCTAssertFalse(rawPoints.isEmpty)
+                        _ = try store.series(for: key, from: S.date(baseTS), to: S.date(baseTS + 5_000), resolution: .minute)
+
+                        if iterations.isMultiple(of: 5) {
+                            let active = try store.activeSeries(since: S.date(baseTS))
+                            XCTAssertEqual(active.count, seriesCount)
+                            let recent = try store.recentSeries(since: S.date(baseTS), maximumPointsPerSeries: 200)
+                            XCTAssertEqual(recent.count, seriesCount)
+                            XCTAssertNotNil(try store.metadata(for: key))
+                            XCTAssertEqual(try store.descriptor(for: cpu.identity), cpu)
+                        }
+                        iterations += 1
+                    }
+                    return iterations
+                }
+            }
+
+            var counts: [Int] = []
+            for try await count in group where count > 0 { counts.append(count) }
+            return counts
+        }
+
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertLessThan(elapsed, .seconds(2), "sustained concurrent read/write/maintain workload took \(elapsed)")
+        XCTAssertEqual(readerIterations.count, 2)
+        for count in readerIterations { XCTAssertGreaterThanOrEqual(count, 25) }
+
+        let finalStep = batches * pointsPerSeriesPerBatch
+        let finalTS = baseTS + Double(finalStep) * stepSeconds
+        for seriesIndex in 0..<seriesCount {
+            let key = keys[seriesIndex]
+            let latest = try XCTUnwrap(store.latest(for: key))
+            XCTAssertEqual(latest.point.timestamp, S.date(finalTS))
+            XCTAssertEqual(latest.point.value, Double(finalStep) + Double(seriesIndex) * 0.1, accuracy: 1e-6)
+            let minutePoints = try store.series(for: key, from: S.date(baseTS), to: S.date(finalTS), resolution: .minute)
+            XCTAssertFalse(minutePoints.isEmpty, "maintenance cycles must have compacted minute rollups")
+        }
+
+        // Final maintenance after readers stop must cleanly truncate the WAL.
+        _ = try store.maintain(now: S.date(finalTS + 60), policy: policy)
+        XCTAssertFalse(store.debugStats.hasPendingWALTruncate)
+        XCTAssertEqual(S.walBytes(for: url), 0)
+
+        store.close()
+        XCTAssertEqual(S.walBytes(for: url), 0)
     }
 }

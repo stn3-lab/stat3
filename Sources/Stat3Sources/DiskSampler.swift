@@ -213,8 +213,7 @@ public final class DiskSampler {
             guard let parent = IOKitSupport.parentEntry(of: entry) else { return nil }
             IOObjectRelease(entry)
             entry = parent
-            guard let name = IOKitSupport.className(of: entry) else { return nil }
-            if name == "IOBlockStorageDriver" {
+            if IOKitSupport.hasClassName(entry, equalTo: "IOBlockStorageDriver") {
                 let found = entry
                 entry = 0
                 return found
@@ -248,16 +247,20 @@ public final class DiskSampler {
         return found ? (read, write) : nil
     }
 
+    nonisolated(unsafe) private static let statisticsKey = "Statistics" as CFString
+    nonisolated(unsafe) private static let bytesReadKey = "Bytes (Read)" as CFString
+    nonisolated(unsafe) private static let bytesWriteKey = "Bytes (Write)" as CFString
+
     private func countsTowardTotals(_ entry: io_registry_entry_t) -> Bool {
         guard let provider = IOKitSupport.parentEntry(of: entry) else { return true }
         defer { IOObjectRelease(provider) }
-        return IOKitSupport.className(of: provider) != "AppleDiskImageDevice"
+        return !IOKitSupport.hasClassName(provider, equalTo: "AppleDiskImageDevice")
     }
 
     private static func statistics(of entry: io_registry_entry_t) -> (read: UInt64, write: UInt64)? {
-        guard let property = IOKitSupport.dictionaryProperty(entry, key: "Statistics"),
-              let read = (property["Bytes (Read)"] as? NSNumber)?.uint64Value,
-              let write = (property["Bytes (Write)"] as? NSNumber)?.uint64Value else { return nil }
+        guard let property = IOKitSupport.cfDictionaryProperty(entry, key: statisticsKey),
+              let read = IOKitSupport.cfUInt64(in: property, key: bytesReadKey),
+              let write = IOKitSupport.cfUInt64(in: property, key: bytesWriteKey) else { return nil }
         return (read, write)
     }
 }

@@ -233,7 +233,12 @@ public final class SystemSampler {
     /// so skipping a tick does not make them look stale.
     private func expectedIntervals(for samples: [Sample], slowInterval: TimeInterval?) -> [SeriesKey: TimeInterval] {
         let slowExpected = slowInterval ?? interval
-        return Dictionary(samples.map { ($0.series, SlowMetrics.contains($0.series.metric.name) ? slowExpected : interval) }, uniquingKeysWith: { _, latest in latest })
+        var result: [SeriesKey: TimeInterval] = [:]
+        result.reserveCapacity(samples.count)
+        for sample in samples {
+            result[sample.series] = SlowMetrics.contains(sample.series.metric.name) ? slowExpected : interval
+        }
+        return result
     }
 
     /// The machine's boot instant from `kern.boottime`, unprivileged and without a subprocess.
