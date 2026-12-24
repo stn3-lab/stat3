@@ -6,7 +6,7 @@ import Stat3Sources
 /// Shared throttled, cancellable history-query runner for embedded module trends and metric drill-downs.
 @MainActor
 final class HistoryFetchScheduler {
-    private(set) var task: Task<Void, Never>?
+    nonisolated(unsafe) private(set) var task: Task<Void, Never>?
     private(set) var token = 0
     private var lastFetchAt: TimeInterval?
 
@@ -18,7 +18,7 @@ final class HistoryFetchScheduler {
         case .week: 120
         }
     }
-    isolated deinit { cancel() }
+    deinit { task?.cancel() }
 
     func cancel() {
         task?.cancel()

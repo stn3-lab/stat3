@@ -37,13 +37,13 @@ class DetailCardView: FlippedLeafView {
         for ((label, value), height) in zip(rows, heights) {
             if let stacked = stackedHeights {
                 drawText(label, in: NSRect(x: x, y: y, width: width, height: stacked.0), container: container, font: DS.Font.body)
-                drawText(value, in: NSRect(x: x, y: y + stacked.0, width: width, height: stacked.1), container: container, font: DS.Font.body)
+                drawText(value, in: NSRect(x: x, y: y + stacked.0, width: width, height: stacked.1), container: container, font: DS.Font.blockLegendValue)
             } else if value.isEmpty {
                 drawWrappedText(label, in: NSRect(x: x, y: y, width: width, height: height))
             } else {
-                let labelW = TextDraw.width(label, font: DS.Font.body), valW = min(TextDraw.width(value, font: DS.Font.body), max(0, width - labelW - 8))
+                let labelW = TextDraw.width(label, font: DS.Font.body), valW = min(TextDraw.width(value, font: DS.Font.blockLegendValue), max(0, width - labelW - 8))
                 drawText(label, in: NSRect(x: x, y: y, width: min(labelW, width), height: height), container: container, font: DS.Font.body)
-                if valW > 0 { drawText(value, in: NSRect(x: x + width - valW, y: y, width: valW, height: height), container: container, font: DS.Font.body, edge: .trailing) }
+                if valW > 0 { drawText(value, in: NSRect(x: x + width - valW, y: y, width: valW, height: height), container: container, font: DS.Font.blockLegendValue, edge: .trailing) }
             }
             y += height + spacing
         }
@@ -54,10 +54,12 @@ class DetailCardView: FlippedLeafView {
 @MainActor
 final class UptimeCardView: DetailCardView {
     struct Row: Equatable { let label, value: String }
-    static let width: CGFloat = 170, cardHeight: CGFloat = 120, verticalInset: CGFloat = 8
+    static let width: CGFloat = 170, cardHeight: CGFloat = 120, sideInset: CGFloat = 8, verticalInset: CGFloat = 8
+    static let labelLineHeight: CGFloat = 15, valueLineHeight: CGFloat = 17
     static let preferredSize = NSSize(width: width, height: cardHeight + verticalInset * 2)
     private(set) var rows: [Row] = []
     var measuredHeight: CGFloat { Self.preferredSize.height }
+    var cardPlateRect: NSRect { NSRect(x: Self.sideInset, y: Self.verticalInset, width: max(0, bounds.width - Self.sideInset * 2), height: Self.cardHeight) }
 
     func update(bootTime: Date?) {
         rows = Self.rows(bootTime: bootTime)
@@ -69,9 +71,10 @@ final class UptimeCardView: DetailCardView {
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let card = NSRect(x: 0, y: Self.verticalInset, width: bounds.width, height: Self.cardHeight)
+        let card = cardPlateRect
         drawCardPlate(card)
-        drawKeyValueRows(rows.map { ($0.label, $0.value) }, x: 7, startY: card.minY + 6, width: card.width - 14, container: card, heights: Array(repeating: 29, count: rows.count), spacing: 9.5, stackedHeights: (12, 17))
+        let rowHeight = Self.labelLineHeight + Self.valueLineHeight
+        drawKeyValueRows(rows.map { ($0.label, $0.value) }, x: card.minX + 8, startY: card.minY + 6, width: max(0, card.width - 16), container: card, heights: Array(repeating: rowHeight, count: rows.count), spacing: 6, stackedHeights: (Self.labelLineHeight, Self.valueLineHeight))
     }
 }
 
@@ -158,7 +161,7 @@ final class VolumeCardView: DetailCardView {
                 let style = Self.segmentStyle(piece.segment), name = NSMutableAttributedString(string: "● ", attributes: [.font: DS.Font.sensorRingDetail, .foregroundColor: style.color, .paragraphStyle: paragraph])
                 name.append(NSAttributedString(string: L10n.shared.text(style.title), attributes: [.font: DS.Font.body, .foregroundColor: DS.Color.label, .paragraphStyle: paragraph]))
                 name.draw(in: NSRect(x: textX, y: y, width: textW, height: lineH))
-                TextDraw.draw(piece.bytes.map(MetricFormatter.shared.volumeSpace) ?? MetricFormatter.missing, in: NSRect(x: textX, y: y + lineH, width: textW, height: lineH), font: DS.Font.body, color: DS.Color.label, alignment: .center)
+                TextDraw.draw(piece.bytes.map(MetricFormatter.shared.volumeSpace) ?? MetricFormatter.missing, in: NSRect(x: textX, y: y + lineH, width: textW, height: lineH), font: DS.Font.blockLegendValue, color: DS.Color.label, alignment: .center)
                 y += lineH * 2 + gap
             }
         }

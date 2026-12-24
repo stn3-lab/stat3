@@ -16,7 +16,17 @@ extension SettingsPageView {
         let historyReveal = revealButton(id: "diagnostics.history.reveal") { [weak self] in
             self?.controller?.historyDatabasePath.map { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : URL(fileURLWithPath: $0).deletingLastPathComponent() }
         }
-        let historyClear = actionButton("settings.diagnostics.history.clear", id: "diagnostics.history.clear") { [weak self] in self?.controller?.onClearHistory?() }
+        let historyClear = actionButton("settings.diagnostics.history.clear", id: "diagnostics.history.clear") { [weak self] in
+            guard let self else { return }
+            self.confirmDestructiveAction(DestructiveConfirmation(
+                title: L10n.shared.text("settings.diagnostics.history.clear.confirmTitle"),
+                message: L10n.shared.text("settings.diagnostics.history.clear.confirmMessage"),
+                confirmTitle: L10n.shared.text("settings.diagnostics.history.clear.confirmAction"),
+                cancelTitle: L10n.shared.text("settings.confirm.cancel")
+            )) { [weak self] in
+                self?.controller?.onClearHistory?()
+            }
+        }
         let historyRow = infoRow("settings.diagnostics.history", detail: "", control: makeSettingsStack([historyReveal, historyClear]))
         let declarationReveal = revealButton(id: "diagnostics.declarations.reveal") { [weak self] in self?.controller?.declarationsDirectory }
         let declarationSummaryRow = infoRow("settings.diagnostics.declarations.folder", detail: "", control: declarationReveal)

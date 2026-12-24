@@ -4,6 +4,11 @@ import Stat3Model
 import Stat3Sources
 import Stat3Store
 
+/// Confirmation copy for an explicit destructive action triggered by the user.
+struct DestructiveConfirmation: Equatable {
+    let title: String, message: String, confirmTitle: String, cancelTitle: String
+}
+
 /// The settings window: a full-height 208pt sidebar, a 640pt reading column inside a scroll view,
 /// and grouped plates with 44pt rows.
 @MainActor
@@ -38,6 +43,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var onApplyBackup: ((ConfigurationBackup) -> Void)?, onLayoutChange: ((SurfaceLayout) -> Void)?, onPageChange: ((Page) -> Void)?
     var onResetConfiguration: (() -> Void)?, onClearHistory: (() -> Void)?, onInstallLocalAIPreset: (() -> Void)?
     var onEditPopup: (() -> Void)?, onWillShow: (() -> Void)?, onVisibilityChange: (() -> Void)?
+    /// Test hook for destructive action confirmation; `nil` presents a modal sheet in production.
+    var confirmDestructiveAction: ((DestructiveConfirmation, NSWindow?, @escaping @MainActor (Bool) -> Void) -> Void)?
     /// Injectable hook for macOS Reduce Transparency; defaults to the live workspace setting.
     var isReduceTransparencyEnabled: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
 

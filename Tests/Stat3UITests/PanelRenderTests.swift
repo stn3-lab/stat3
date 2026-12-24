@@ -61,9 +61,9 @@ final class PanelRenderTests: XCTestCase {
 
     func testPanelReferenceHeightsAndCatalogFiltering() throws {
         for (view, width, height, ids, name) in [
-            (P.panel(.memory), CGFloat(270), CGFloat(285), ["memory.composition", "memory.processes", "memory.pages", "memory.swap"], "memory-panel"),
+            (P.panel(.memory), CGFloat(270), CGFloat(296), ["memory.composition", "memory.processes", "memory.pages", "memory.swap"], "memory-panel"),
             (P.panel(.gpu), 272, 38, ["gpu.ane"], "gpu-panel-reference"),
-            (diskPanel(), 301, 340, ["disk.volume./", "disk.volume./Volumes/docking", "disk.activity", "disk.processes"], "disk-panel"),
+            (diskPanel(), 301, 352, ["disk.volume./", "disk.volume./Volumes/docking", "disk.activity", "disk.processes"], "disk-panel"),
             (networkPanel(), 301, 221, ["network.location", "network.interface.en0", "network.interface.en1", "network.publicIP", "network.addresses", "network.inactive"], "network-panel"),
         ] {
             XCTAssertTrue(view.preferredSize.width == width && view.rows.map(\.id) == ids)
@@ -307,7 +307,19 @@ final class PanelRenderTests: XCTestCase {
         XCTAssertEqual([single.valueWidth, single.totalWidth, wide.valueWidth, wide.totalWidth, rw.valueWidth, rw.gap, rw.totalWidth], [60, 60, 92, 92, 54, 6, 114])
         for (sort, format, expected) in [(ProcessSample.Sort.memory, ProcessFormat.sizeAndPercent, wide), (.memory, .size, single), (.memory, .usePercent, single), (.cpu, .sizeAndPercent, single)] { XCTAssertEqual(ModulePanelView.processColumns(for: sort, format: format), expected) }
         XCTAssertLessThanOrEqual(TextDraw.size("1.42 GB (8.9%)", font: DS.Font.processValue).width, wide.valueWidth)
-        for (rate, expected) in [(nil, "–"), (0, "–"), (999, "999B"), (1_500, "2K"), (1_500_000, "1.5M"), (1_500_000_000, "1.5G")] as [(Double?, String)] { XCTAssertEqual(ModulePanelView.processRate(rate), expected) }
+        for (rate, expected) in [(nil, MetricFormatter.missing), (0, MetricFormatter.missing), (999, "999B"), (1_500, "2K"), (1_500_000, "1.5M"), (1_500_000_000, "1.5G")] as [(Double?, String)] { XCTAssertEqual(ModulePanelView.processRate(rate), expected) }
+        let savedLocale = MetricFormatter.currentLocale
+        defer { MetricFormatter.currentLocale = savedLocale }
+        MetricFormatter.currentLocale = Locale(identifier: "de_DE")
+        XCTAssertEqual(ModulePanelView.processRate(1_500_000), "1,5M")
+        MetricFormatter.currentLocale = savedLocale
+
+        // Peak pair layout keeps long localized labels from colliding.
+        let peakRect = NSRect(x: 16, y: 0, width: 220, height: 16)
+        let peaks = ModulePanelView.peakPairLayout(left: ("Peak Upload Throughput", "123.4 MB/s"), right: ("Peak Download Throughput", "987.6 MB/s"), in: peakRect)
+        XCTAssertEqual(peaks.count, 2)
+        XCTAssertLessThanOrEqual(peaks[0].value.maxX + 8, peaks[1].name.minX + 0.01)
+        XCTAssertTrue(peaks[0].name.minX >= peakRect.minX && peaks[1].value.maxX <= peakRect.maxX + 0.01)
         XCTAssertEqual([ModulePanelView.processPlaceholder(for: nil, rows: []), ModulePanelView.processPlaceholder(for: [], rows: []), ModulePanelView.processPlaceholder(for: [], rows: U.sampleProcesses())], ["panel.processes.loading", "panel.processes.empty", nil])
         for language in ResolvedLanguage.allCases {
             let table = try XCTUnwrap(L10n.tables[language])
@@ -534,6 +546,7 @@ final class DetailCardAndFreshnessTests: XCTestCase {
         let uptimeCard = UptimeCardView(frame: NSRect(origin: .zero, size: UptimeCardView.preferredSize))
         uptimeCard.update(bootTime: boot)
         XCTAssertTrue(try uptimePanel.rows[uptimeIdx].isUptimeRow && uptimePanel.rows[uptimeIdx].opensCard && XCTUnwrap(uptimePanel.detailTarget(row: uptimeIdx, line: nil)).isUptime && uptimeCard.rows.first?.value == MetricFormatter.poweredOn(boot) && uptimeCard.measuredHeight == 136)
+        XCTAssertTrue(UptimeCardView.labelLineHeight > 12 && UptimeCardView.sideInset == 8 && uptimeCard.cardPlateRect.minX == 8 && uptimeCard.cardPlateRect.maxX == UptimeCardView.width - 8)
 
         let usage = try XCTUnwrap(VolumeUsage(totalBytes: 500_000_000_000, purgeableBytes: 25_000_000_000, availableBytes: 75_000_000_000))
         let full = P.volumeCard(usage, showPurgeable: true), compact = P.volumeCard(usage, showPurgeable: false)
@@ -710,7 +723,7 @@ final class SensorHoverTests: XCTestCase {
         let (view, window) = hosted(), temp = try U.rowIndex("sensors.temperature", in: view), initialFrame = try XCTUnwrap(view.trendViewport?.frame), lineTop = view.lineRect(row: temp, line: 1).minY
         P.hover(view, y: lineTop + 8, window: window)
         let wash = try XCTUnwrap(view.hoverHighlight(row: temp))
-        U.assertApprox([(wash.minX, 8), (wash.width, view.bounds.width - 16), (wash.height, 9), (wash.minY, lineTop + 4)], accuracy: 0.01)
+        U.assertApprox([(wash.minX, 8), (wash.width, view.bounds.width - 16), (wash.height, 15), (wash.minY, lineTop + 1)], accuracy: 0.01)
         for (line, expected) in [(1, "CPU Performance Core 4"), (2, "Wi-Fi")] {
             P.hover(view, y: view.lineRect(row: temp, line: line).minY + 8, window: window)
             XCTAssertTrue(view.trendTarget?.title == expected && view.trendViewport?.frame == initialFrame)

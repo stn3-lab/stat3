@@ -113,6 +113,22 @@ final class CardCanvasTests: XCTestCase {
         XCTAssertTrue(frames.count == 2 && frames[0].value.maxX <= frames[1].dot.minX - 8 && frames.allSatisfy { $0.value.width > 0 })
         U.assertApprox([(frames[0].dot.minX, DS.Metrics.popupInset), (frames[1].value.maxX, DS.Metrics.popupWidth - DS.Metrics.popupInset)])
 
+        // Stable columns: changing values from 1% to 100% does not shift dots or labels horizontally, and 3 groups stay non-overlapping inside bounds.
+        let stableLegend = LegendRowView(frame: NSRect(x: 0, y: 0, width: DS.Metrics.popupWidth, height: 26))
+        let refs2 = [MetricRef.local(BuiltinMetrics.cpuUser.name), .local(BuiltinMetrics.cpuSystem.name)]
+        stableLegend.update(refs2, snapshot: U.snapshot([s(BuiltinMetrics.cpuUser, 0.01), s(BuiltinMetrics.cpuSystem, 0.02)], at: now))
+        let lowFrames = stableLegend.groupFrames()
+        stableLegend.update(refs2, snapshot: U.snapshot([s(BuiltinMetrics.cpuUser, 0.99), s(BuiltinMetrics.cpuSystem, 1.00)], at: now))
+        let highFrames = stableLegend.groupFrames()
+        XCTAssertEqual(lowFrames.map(\.dot), highFrames.map(\.dot))
+        XCTAssertEqual(lowFrames.map(\.label.minX), highFrames.map(\.label.minX))
+
+        let refs3 = [MetricRef.local(BuiltinMetrics.cpuUser.name), .local(BuiltinMetrics.cpuSystem.name), .local(BuiltinMetrics.cpuUtilization.name)]
+        stableLegend.update(refs3, snapshot: U.snapshot([s(BuiltinMetrics.cpuUser, 0.42), s(BuiltinMetrics.cpuSystem, 0.17), s(BuiltinMetrics.cpuUtilization, 0.59)], at: now))
+        let threeFrames = stableLegend.groupFrames()
+        XCTAssertEqual(threeFrames.count, 3)
+        XCTAssertTrue(threeFrames[0].value.maxX < threeFrames[1].dot.minX && threeFrames[1].value.maxX < threeFrames[2].dot.minX && threeFrames[2].value.maxX <= DS.Metrics.popupWidth - DS.Metrics.popupInset + 0.01)
+
         let narrowLegend = LegendRowView(frame: NSRect(x: 0, y: 0, width: DS.Metrics.popupInset * 2 + 12, height: 26))
         narrowLegend.update([.local(BuiltinMetrics.cpuUser.name), .local(BuiltinMetrics.cpuSystem.name)], snapshot: cpuUserSystemSnapshot())
         let narrowFrames = narrowLegend.groupFrames()
@@ -352,6 +368,10 @@ final class CardHeaderClearanceTests: XCTestCase {
         let titleOnly = HeaderLeafView.layoutRects(width: width, title: "Very Long Metric Title", detail: "3.45 GHz · 88°", reservesTrailingClearance: true)
         XCTAssertEqual(overlap.detail.maxX, editing.maxX, accuracy: 0.01)
         XCTAssertTrue(try overlap.title.maxX <= overlap.detail.minX - 6 + 0.01 && XCTUnwrap(overlap.primary).maxX <= overlap.detail.minX - 6 + 0.01 && titleOnly.title.maxX <= titleOnly.detail.minX - 6 + 0.01)
+        // Baseline alignment: title, primary reading, and detail share the same baseline.
+        let primaryRect = try XCTUnwrap(overlap.primary)
+        U.assertApprox([(overlap.title.minY + DS.Font.body.ascender, primaryRect.minY + DS.Font.headerReading.ascender),
+                        (overlap.detail.minY + DS.Font.headerDetail.ascender, primaryRect.minY + DS.Font.headerReading.ascender)], accuracy: 0.05)
 
         let cpuSnap = U.snapshot([U.series(BuiltinMetrics.cpuFrequency, 3_200_000_000), U.series(BuiltinMetrics.cpuTemperature, 58)])
         let cpuCard = U.cardView(BuiltinCards.cpu(), snapshot: cpuSnap), header = try XCTUnwrap(U.views(of: HeaderLeafView.self, in: cpuCard).first)

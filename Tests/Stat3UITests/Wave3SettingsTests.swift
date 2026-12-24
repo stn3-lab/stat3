@@ -189,6 +189,87 @@ final class Wave3SettingsTests: XCTestCase {
         XCTAssertTrue(cleared && U.buttons(in: h.content).count { $0.title == L10n.shared.text("settings.diagnostics.reveal") } == 2)
     }
 
+    func testDestructiveResetAndClearHistoryConfirmationsCancelAndConfirm() throws {
+        // 1. Reset… on General page: Cancel aborts, Confirm executes.
+        var resetCount = 0, received: [DestructiveConfirmation] = [], shouldConfirm = false
+        let general = try H(page: .general, fresh: true) {
+            $0.onResetConfiguration = { resetCount += 1 }
+            $0.confirmDestructiveAction = { confirmation, _, reply in
+                received.append(confirmation)
+                reply(shouldConfirm)
+            }
+        }
+        defer { general.close() }
+        try general.click("settings.configuration.reset")
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received[0].title, L10n.shared.text("settings.configuration.reset.confirmTitle"))
+        XCTAssertEqual(resetCount, 0, "Cancelling Reset… must not reset configuration")
+
+        shouldConfirm = true
+        try general.click("settings.configuration.reset")
+        XCTAssertEqual(resetCount, 1, "Confirming Reset… must execute reset")
+
+        // 2. Clear History on Diagnostics page: Cancel aborts, Confirm executes.
+        var clearCount = 0
+        shouldConfirm = false
+        received.removeAll()
+        let diagnostics = try H(page: .diagnostics, fresh: true) {
+            $0.historyDatabasePath = "/tmp/stat3-confirm-history.sqlite"
+            $0.onClearHistory = { clearCount += 1 }
+            $0.confirmDestructiveAction = { confirmation, _, reply in
+                received.append(confirmation)
+                reply(shouldConfirm)
+            }
+        }
+        defer { diagnostics.close() }
+        try diagnostics.click("settings.diagnostics.history.clear")
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received[0].title, L10n.shared.text("settings.diagnostics.history.clear.confirmTitle"))
+        XCTAssertEqual(clearCount, 0, "Cancelling Clear History must not clear history")
+
+        shouldConfirm = true
+        try diagnostics.click("settings.diagnostics.history.clear")
+        XCTAssertEqual(clearCount, 1, "Confirming Clear History must clear history")
+
+        // 3. Confirmation sheet buttons wire Cancel -> false and Destructive -> true, and sheet deallocates cleanly after completion.
+        var results: [Bool] = []
+        weak var weakSheet: NSPanel?
+        try autoreleasepool {
+            weak var sheetRef: NSPanel?
+            let sheet = SettingsPageView.makeConfirmationSheet(received[0]) { confirmed in
+                results.append(confirmed)
+                sheetRef?.orderOut(nil)
+            }
+            (weakSheet, sheetRef) = (sheet, sheet)
+            let sheetContent = try XCTUnwrap(sheet.contentView)
+            try XCTUnwrap(U.buttons(in: sheetContent).first { $0.accessibilityIdentifier() == "settings.confirm.cancel" }).performClick(nil)
+            try XCTUnwrap(U.buttons(in: sheetContent).first { $0.accessibilityIdentifier() == "settings.confirm.destructive" }).performClick(nil)
+        }
+        XCTAssertEqual(results, [false, true])
+        XCTAssertNil(weakSheet, "Confirmation sheet must deallocate after completion")
+
+        // 4. Stacked GroupPlateViews keep a 12pt gap, mode popups widen to 128pt, and catalog filter fits 768pt min width.
+        let diagPlates = U.views(of: GroupPlateView.self, in: diagnostics.content).sorted { $0.frame.minY < $1.frame.minY }
+        XCTAssertGreaterThanOrEqual(diagPlates.count, 3)
+        let stackedGap = diagPlates[diagPlates.count - 1].frame.minY - diagPlates[diagPlates.count - 2].frame.maxY
+        XCTAssertEqual(stackedGap, 12, accuracy: 0.5)
+
+        let menuBar = try H(page: .menuBar, fresh: true) { $0.update(snapshot: .empty, layout: Configuration.factory.layout(for: .menuBar)) }
+        defer { menuBar.close() }
+        let slotPopup = try XCTUnwrap(U.views(of: SurfaceSlotRow.self, in: menuBar.content).first.flatMap { U.popups(in: $0).first })
+        XCTAssertEqual(slotPopup.frame.width, 128, accuracy: 1)
+
+        let minWidthModules = try H(module: .network, fresh: true) { $0.update(snapshot: U.networkInterfacesSnapshot(), layout: nil) }
+        defer { minWidthModules.close() }
+        minWidthModules.window.setFrame(NSRect(x: 0, y: 0, width: 768, height: 640), display: false)
+        _ = try minWidthModules.layout()
+        let filterSearch = try XCTUnwrap(U.controls(of: NSSearchField.self, in: minWidthModules.content).first)
+        let selectNone = try minWidthModules.button("settings.modules.filter.selectNone")
+        let row = try XCTUnwrap(filterSearch.superview)
+        XCTAssertTrue(filterSearch.frame.width >= 110 && filterSearch.frame.width <= 220
+                      && selectNone.convert(selectNone.bounds, to: row).maxX <= row.bounds.maxX + 0.5)
+    }
+
     func testLaunchAtLoginServiceApprovalErrorAndStatusTransitions() throws {
         let stub = U.FakeLoginItemService(), h = try H(page: .general, fresh: true) { $0.loginItemService = stub }
         defer { h.close() }

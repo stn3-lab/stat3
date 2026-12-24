@@ -67,6 +67,7 @@ final class EdgeStripTests: XCTestCase {
         let content = makeContent(references: [cpuRef, memRef, gpuRef], snapshot: metricSnapshot([(M.cpuUtilization.name, 0.42), (M.memoryPressure.name, 0.55), (M.gpuUtilization.name, 0.12)]))
         XCTAssertTrue(content.items.filter { !$0.isHidden }.count == 3 && content.items.prefix(3).map(\.value.stringValue) == ["42%", "55%", "12%"]
                       && content.items[1].label.stringValue == L10n.shared.text("metric.memory.pressure.short") && content.miniRings.count == 3)
+        XCTAssertTrue(EdgeStripItem.labelHeight >= 13 && EdgeStripItem.valueHeight >= 16 && content.items[0].value.lineBreakMode == .byTruncatingTail)
 
         func fraction(_ metric: BuiltinMetric, _ value: Double, role: ColorRole) throws -> Double { try XCTUnwrap(EdgeStripItems.reading(ChartReading(series: [series(metric.name, value)]), color: DS.Color.data(role)).fraction) }
         XCTAssertGreaterThan(try fraction(M.cpuTemperature, 95, role: .primary), try fraction(M.cpuTemperature, 40, role: .primary) + 0.4)

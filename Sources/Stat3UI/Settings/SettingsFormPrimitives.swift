@@ -206,7 +206,7 @@ final class SurfaceSlotRow: DraggableListRow {
         if onMode != nil {
             let picker = makeSettingsPopup()
             (picker.target, picker.action, popup) = (self, #selector(controlFired(_:)), picker)
-            picker.pin(width: 104)
+            picker.pin(width: 128)
             arranged.append(picker)
         }
         func addIcon(_ symbol: String, tip: String? = nil) -> NSButton {

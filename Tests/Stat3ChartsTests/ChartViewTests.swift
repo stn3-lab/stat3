@@ -20,6 +20,17 @@ final class ChartViewTests: XCTestCase {
         XCTAssertEqual(runs[1].font.pointSize, 26.2 * 0.64, accuracy: 0.1)
         XCTAssertEqual(RingChartView.ringValueRuns(text: "1.06", font: large).count, 1, "only a trailing percent sign gets the smaller face")
         XCTAssertEqual(RingChartView.ringValueRuns(text: "%", font: large).count, 1, "a lone sign has no number to sit beside")
+
+        // Tabular digits keep digit advances equal so live updates do not jitter horizontally.
+        XCTAssertEqual(TextDraw.size("11%", font: large).width, TextDraw.size("88%", font: large).width, accuracy: 0.01)
+
+        // Smooth width-based sizing: no abrupt 0.6x drop when moving from 4 to 5 characters.
+        let p99 = RingChartView.ringValueFont(diameter: 72, text: "99%").pointSize
+        let p100 = RingChartView.ringValueFont(diameter: 72, text: "100%").pointSize
+        let p999 = RingChartView.ringValueFont(diameter: 72, text: "99.9%").pointSize
+        let p1000 = RingChartView.ringValueFont(diameter: 72, text: "100.0%").pointSize
+        XCTAssertTrue(p99 >= p100 && p100 >= p999 && p999 >= p1000)
+        XCTAssertGreaterThan(p999 / p100, 0.75, "5-char value must scale smoothly without a 0.6x cliff")
     }
 
     func testReadingAvailabilityDrawingTypographyAndDialFit() throws {

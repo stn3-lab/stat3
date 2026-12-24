@@ -58,24 +58,33 @@ enum MenuBarStrip {
             ))
         }
     }
+    static func cellRect(for cell: Cell, originX x: CGFloat, width: CGFloat, layout: CGFloat, height: CGFloat) -> NSRect {
+        let anchorsTrailing: Bool = switch cell {
+        case .text(_, .right), .bandwidth, .activity: true
+        case .graph(_, _, .some, _, _), .cores(_, .some, _, _), .dial(_, _, .some, _, _): true
+        default: false
+        }
+        return NSRect(x: x, y: 0, width: anchorsTrailing ? max(width, layout) : width, height: height)
+    }
+
     static func image(measured: [MeasuredCard], gap: CGFloat = defaultRowGap, presentations: [UUID: MenuBarPresentation] = [:],
                       reservedWidths: [UUID: CGFloat] = [:], monochrome: Bool = false) -> NSImage? {
         let drawable: [(cell: Cell, width: CGFloat, layout: CGFloat)] = measured.compactMap { item in
             let presentation = presentations[item.card.id] ?? .full
             guard presentation.isVisible else { return nil }
             let resolved = item.resolved(for: presentation)
-            return (resolved.cell, resolved.width, max(reservedWidths[item.card.id] ?? 0, resolved.width))
+            return (resolved.cell, resolved.width, ceil(max(reservedWidths[item.card.id] ?? 0, resolved.width)))
         }
         guard !drawable.isEmpty else { return nil }
         let rowGap = max(0, gap), height: CGFloat = 18
-        let width = drawable.reduce(0) { $0 + $1.layout } + rowGap * CGFloat(max(0, drawable.count - 1))
+        let width = ceil(drawable.reduce(0) { $0 + $1.layout } + rowGap * CGFloat(max(0, drawable.count - 1)))
         guard width > 0 else { return nil }
         return NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
             MainActor.assumeIsolated {
                 NSGraphicsContext.current?.imageInterpolation = .high
                 var x: CGFloat = 0
                 for part in drawable {
-                    draw(cell: part.cell, in: NSRect(x: x, y: 0, width: part.width, height: height), monochrome: monochrome)
+                    draw(cell: part.cell, in: cellRect(for: part.cell, originX: x, width: part.width, layout: part.layout, height: height), monochrome: monochrome)
                     x += part.layout + rowGap
                 }
             }
@@ -481,7 +490,7 @@ enum MenuBarStrip {
     }
 
     private static func drawText(_ text: String, in rect: NSRect, alignment: NSTextAlignment) { TextDraw.draw(text, in: rect, font: font, color: DS.Color.label, alignment: alignment, verticallyCentered: true) }
-    private static func textWidth(_ text: String) -> CGFloat { TextDraw.size(text, font: font).width + 0.5 }
+    private static func textWidth(_ text: String) -> CGFloat { ceil(TextDraw.size(text, font: font).width + 0.5) }
     static func shortReading(_ text: String?) -> String {
         guard let text, !text.isEmpty else { return MetricFormatter.missing }
         let (number, unit) = ReadingText.splitValueAndUnit(text)

@@ -57,7 +57,8 @@ class SettingsPreviewView: NSView {
         Schematic.card(in: bounds, radius: 12)
         drawSchematic(in: NSRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - 16)))
         let text = L10n.shared.text("settings.schematic"), size = TextDraw.size(text, font: DS.Font.note)
-        drawNote(text, in: NSRect(x: bounds.maxX - size.width - 2, y: bounds.maxY - size.height - 1, width: size.width + 1, height: size.height), color: DS.Color.tertiaryLabel)
+        let captionRect = TextDraw.flipRect(NSRect(x: bounds.maxX - size.width - 2, y: bounds.maxY - size.height - 1, width: size.width + 1, height: size.height), in: bounds, isRTL: isRTL)
+        drawNote(text, in: captionRect, alignment: TextDraw.trailingAlignment(isRTL: isRTL), color: DS.Color.tertiaryLabel)
     }
     func drawPanel(_ rect: NSRect, radius: CGFloat = 10, alpha: CGFloat = 1) { Schematic.rounded(rect, radius: radius, fill: DS.Color.controlBackground.withAlphaComponent(alpha)) }
     func drawNote(_ text: String, in rect: NSRect, alignment: NSTextAlignment = .left, font: NSFont = DS.Font.note, color: NSColor = DS.Color.schematicInk) { TextDraw.draw(text, in: rect, font: font, color: color, alignment: alignment) }
@@ -96,6 +97,8 @@ final class EdgePreviewView: SettingsPreviewView {
         let ref = references[index], r = snapshot.reading(for: ref)
         return (EdgeStripItems.reading(r, color: EdgeStripItems.color(for: index), descriptor: r.primary.flatMap { snapshot.descriptors[$0.key.metric] }), EdgeStripItems.label(for: ref, snapshot: snapshot, reading: r))
     }
+    static let expandedVerticalThickness: CGFloat = 100
+
     override func drawSchematic(in rect: NSRect) {
         guard let desktop = drawDesktop(in: rect, inset: 8) else { return }
         guard beat != nil || (enabled && !references.isEmpty) else { return drawStatus(enabled: enabled, in: desktop) }
@@ -103,23 +106,37 @@ final class EdgePreviewView: SettingsPreviewView {
         let expanded = beat != nil || isHovered, strip = Self.stripRect(in: desktop, edge: e, expanded: expanded, offset: off, items: references.count)
         if beat == .fullScreen { drawPanel(desktop.insetBy(dx: 1, dy: 1), radius: 7) }
         else if !references.isEmpty, strip.width > 1, strip.height > 1 {
-            let (thick, span) = e.pick((strip.width, strip.height), (strip.height, strip.width)), count = min(references.count, max(1, Int((span - 10) / e.pick(24, 54)))), pitch = (span - 10) / CGFloat(count)
-            Schematic.rounded(strip, radius: thick / 2, fill: expanded ? DS.Color.controlBackground : DS.Color.black, stroke: expanded ? DS.Color.settingsGroupRim : nil)
+            let (thick, span) = e.pick((strip.width, strip.height), (strip.height, strip.width))
+            let pad: CGFloat = expanded ? 10 : 5, usableSpan = max(1, span - pad * 2)
+            let count = min(references.count, max(1, Int(usableSpan / e.pick(24, 62)))), pitch = usableSpan / CGFloat(count)
+            Schematic.rounded(strip, radius: expanded ? min(18, thick / 2) : thick / 2, fill: expanded ? DS.Color.controlBackground : DS.Color.black, stroke: expanded ? DS.Color.settingsGroupRim : nil)
+            let ringDiameter: CGFloat = expanded ? 15 : min(8.2, thick * 0.64 + 1.2)
+            let ringCenterOffset: CGFloat = expanded ? 15 : thick / 2
+            let rtl = isRTL
             for i in 0..<count {
-                let (r, label) = previewItem(at: i), along = 5 + pitch * (CGFloat(i) + 0.5), c = e.pick(NSPoint(x: strip.minX + 10, y: strip.maxY - along), NSPoint(x: strip.minX + along, y: strip.midY + (expanded ? 4 : 0)))
-                drawDial(center: c, diameter: expanded ? 15.8 : min(8.2, thick * 0.64 + 1.2), fraction: r.fraction, color: r.color)
-                let w = e.pick(max(0, strip.maxX - c.x - 15), max(8, pitch - 4))
-                if expanded, !e.isVertical || w > 10 { drawNote("\(label) \(r.text)", in: NSRect(x: e.pick(c.x + 11, c.x - w / 2), y: e.pick(c.y - 6, strip.minY + 1), width: w, height: 12), alignment: e.pick(.left, .center), font: DS.Font.edgeStripLabel) }
+                let (r, label) = previewItem(at: i), along = pad + pitch * (CGFloat(i) + 0.5)
+                let ltrRingX = strip.minX + ringCenterOffset
+                let ringX = rtl ? strip.maxX - ringCenterOffset : ltrRingX
+                let c = e.pick(NSPoint(x: ringX, y: strip.maxY - along), NSPoint(x: strip.minX + along, y: strip.midY + (expanded ? 5 : 0)))
+                drawDial(center: c, diameter: ringDiameter, fraction: r.fraction, color: r.color)
+                let textX = ltrRingX + ringDiameter / 2 + 5
+                let w = e.pick(max(0, strip.maxX - textX - 8), max(8, pitch - 6))
+                if expanded, !e.isVertical || w > 10 {
+                    let ltrRect = NSRect(x: e.pick(textX, c.x - w / 2), y: e.pick(c.y - 6.5, strip.minY + 2), width: w, height: 13)
+                    let targetRect = e.isVertical ? TextDraw.flipRect(ltrRect, in: strip, isRTL: rtl) : ltrRect
+                    drawNote("\(label) \(r.text)", in: targetRect, alignment: e.pick(TextDraw.leadingAlignment(isRTL: rtl), .center), font: DS.Font.sensorRingDetail)
+                }
             }
-            if references.count > count { drawNote("+\(references.count - count)", in: Self.overflowIndicatorRect(in: desktop, strip: strip, edge: e, width: 24), font: DS.Font.edgeStripLabel) }
+            if references.count > count { drawNote("+\(references.count - count)", in: Self.overflowIndicatorRect(in: desktop, strip: strip, edge: e, width: 24), font: DS.Font.sensorRingDetail) }
         }
         if let beat { drawCursor(at: beat == .pin ? NSPoint(x: desktop.midX, y: desktop.midY) : beat == .fullScreen ? NSPoint(x: desktop.midX, y: desktop.maxY - 30) : NSPoint(x: strip.midX, y: strip.midY)) }
-        drawNote(L10n.shared.text(beat?.titleKey ?? "settings.edge.hoverHint"), in: NSRect(x: desktop.minX + 8, y: desktop.maxY - 34, width: max(0, desktop.width - 16), height: 14), font: DS.Font.edgeStripLabel)
+        drawNote(L10n.shared.text(beat?.titleKey ?? "settings.edge.hoverHint"), in: NSRect(x: desktop.minX + 8, y: desktop.maxY - 34, width: max(0, desktop.width - 16), height: 14), alignment: TextDraw.leadingAlignment(isRTL: isRTL), font: DS.Font.edgeStripLabel)
     }
     static func stripRect(in tile: NSRect, edge: EdgeStripEdge, expanded: Bool, offset: Double = 0.5, items: Int = 4) -> NSRect {
         let span = edge.pick(tile.height, tile.width), box = tile.insetBy(dx: min(edge.pick(2, 4), tile.width / 2), dy: min(edge.pick(4, 2), tile.height / 2))
-        let len = max(0, min(max(0, span - 8), max(36, expanded ? CGFloat(max(1, items)) * edge.pick(26, 54) + edge.pick(10, 12) : span * 0.66)))
-        return EdgeStripLayout.frame(size: edge.size(thickness: expanded ? edge.pick(66, 38) : 9, length: len), edge: edge, offset: offset, geometry: EdgeStripScreenGeometry(frame: box, visibleFrame: box))
+        let len = max(0, min(max(0, span - 8), max(36, expanded ? CGFloat(max(1, items)) * edge.pick(26, 66) + edge.pick(20, 16) : span * 0.66)))
+        let expandedThick = edge.pick(min(expandedVerticalThickness, max(66, box.width - 24)), 38)
+        return EdgeStripLayout.frame(size: edge.size(thickness: expanded ? expandedThick : 9, length: len), edge: edge, offset: offset, geometry: EdgeStripScreenGeometry(frame: box, visibleFrame: box))
     }
     static func overflowIndicatorRect(in tile: NSRect, strip: NSRect, edge: EdgeStripEdge, width: CGFloat) -> NSRect {
         edge == .top ? NSRect(x: strip.midX - width / 2, y: max(tile.minY + 1, strip.minY - 12), width: width, height: 11) : NSRect(x: clamp(edge == .right ? strip.minX - width - 2 : strip.maxX + 2, tile.minX + 1, tile.maxX - width - 1), y: strip.minY + 2, width: width, height: 11)
@@ -143,11 +160,13 @@ final class MenuBarPreviewView: SettingsPreviewView {
     override func drawSchematic(in rect: NSRect) {
         guard rect.width > 40, rect.height > 20, let bar = showsDesktop ? drawDesktop(in: rect, radius: DS.Metrics.settingsGroupRadius, bandHeight: 24).map({ NSRect(x: $0.minX, y: $0.maxY - 24, width: $0.width, height: 24) }) : rect.centered(size: NSSize(width: rect.width - 8, height: clamp(rect.height * 0.72, 20, 34))), showsDesktop || bar.width > 80 else { return }
         if !showsDesktop { Schematic.rounded(bar, radius: 7, fill: DS.Color.previewMenuBarFill) }
-        Self.drawSymbol("apple.logo", in: NSRect(x: bar.minX + 12, y: bar.midY - 7, width: 14, height: 14), color: DS.Color.previewMenuBarInk, pointSize: 11)
+        Self.drawSymbol("apple.logo", in: TextDraw.flipRect(NSRect(x: bar.minX + 12, y: bar.midY - 7, width: 14, height: 14), in: bar, isRTL: isRTL), color: DS.Color.previewMenuBarInk, pointSize: 11)
         if enabled, let img = stripImage, img.size.width > 0 {
             let s = min(1, max(1, bar.width - 74) / img.size.width), sz = NSSize(width: img.size.width * s, height: img.size.height * s)
-            img.draw(in: NSRect(x: bar.maxX - 14 - sz.width, y: bar.midY - sz.height / 2, width: sz.width, height: sz.height))
-        } else if !enabled || !showsDesktop { drawStatus(enabled: enabled, in: NSRect(x: bar.maxX - 134, y: bar.midY - 7, width: 120, height: 14), alignment: .right) }
+            img.draw(in: TextDraw.flipRect(NSRect(x: bar.maxX - 14 - sz.width, y: bar.midY - sz.height / 2, width: sz.width, height: sz.height), in: bar, isRTL: isRTL))
+        } else if !enabled || !showsDesktop {
+            drawStatus(enabled: enabled, in: TextDraw.flipRect(NSRect(x: bar.maxX - 134, y: bar.midY - 7, width: 120, height: 14), in: bar, isRTL: isRTL), alignment: TextDraw.trailingAlignment(isRTL: isRTL))
+        }
     }
 }
 
@@ -181,7 +200,7 @@ final class PopupPreviewView: SettingsPreviewView {
             drawPanel(detail, radius: 9, alpha: 0.96)
             if let s = cards.first.map({ cardSummary($0, fixedPrimaryRole: true) }) {
                 drawDial(center: NSPoint(x: detail.midX, y: detail.maxY - 38), diameter: min(48, detail.width * 0.36) + 2.5, fraction: s.item.fraction, color: s.item.color)
-                drawNote("\(s.title) · \(s.item.text)", in: NSRect(x: detail.minX + 8, y: detail.minY + 10, width: detail.width - 16, height: 14), alignment: .center)
+                drawNote("\(s.title) · \(s.item.text)", in: NSRect(x: detail.minX + 8, y: detail.minY + 10, width: detail.width - 16, height: 14), alignment: .center, font: DS.Font.headerDetail)
             }
             return drawCursor(at: NSPoint(x: detail.midX, y: detail.midY))
         }
@@ -190,23 +209,28 @@ final class PopupPreviewView: SettingsPreviewView {
     }
     private func drawCardList(in panel: NSRect, radius: CGFloat, inset: (CGFloat, CGFloat), overview: Bool) {
         drawPanel(panel, radius: radius)
-        let inner = panel.insetBy(dx: inset.0, dy: inset.1)
+        let inner = panel.insetBy(dx: inset.0, dy: inset.1), rtl = isRTL
         if overview, !enabled { return drawStatus(enabled: false, in: inner) }
         guard !cards.isEmpty else { return drawStatus(enabled: true, emptyKey: "settings.preview.noCards", in: inner) }
         let rows = min(cards.count, 4), rowH = inner.height / CGFloat(rows), valueW: CGFloat = 52
         for i in 0..<rows {
             let row = NSRect(x: inner.minX, y: inner.maxY - CGFloat(i + 1) * rowH, width: inner.width, height: rowH), s = cardSummary(cards[i])
-            let side = clamp(rowH - 8, 12, 22), mark = NSRect(x: row.minX + 2, y: row.midY - side / 2, width: side, height: side), chart = s.binding?.chart ?? .value
+            let side = clamp(rowH - 8, 12, 22), ltrMark = NSRect(x: row.minX + 2, y: row.midY - side / 2, width: side, height: side), mark = TextDraw.flipRect(ltrMark, in: row, isRTL: rtl), chart = s.binding?.chart ?? .value
             if [.ring, .ringGroup, .value, .detailCard].contains(chart) { drawDial(center: NSPoint(x: mark.midX, y: mark.midY), diameter: side, fraction: s.item.fraction, color: s.item.color) }
             else if let p = s.reading.primary, p.isAvailable, !p.points.isEmpty {
                 if chart == .sparkline || chart == .line { BarPlotDraw.drawNormalizedLine(layout: BarColumns.make(series: [p], columns: min(24, p.points.count)), series: 0, in: mark, color: s.item.color, lineWidth: 1.4) }
                 else if let h = Self.normalizedBarHeights(for: p.points.suffix(8).map(\.value), maxHeight: mark.height) { BarPlotDraw.drawStacked(layout: Self.barColumns([h.map(Double.init)]), series: [(0, s.item.color)], scale: Double(mark.height), in: mark, isFlipped: false) }
             }
-            drawNote(s.title, in: NSRect(x: mark.maxX + 6, y: row.midY - 7, width: max(10, row.maxX - mark.maxX - 6 - valueW), height: 14))
-            drawNote(s.item.text, in: NSRect(x: row.maxX - valueW, y: row.midY - 7, width: valueW, height: 14), alignment: .right)
+            let titleRect = TextDraw.flipRect(NSRect(x: ltrMark.maxX + 6, y: row.midY - 7, width: max(10, row.maxX - ltrMark.maxX - 6 - valueW), height: 14), in: row, isRTL: rtl)
+            let valueRect = TextDraw.flipRect(NSRect(x: row.maxX - valueW, y: row.midY - 7, width: valueW, height: 14), in: row, isRTL: rtl)
+            drawNote(s.title, in: titleRect, alignment: TextDraw.leadingAlignment(isRTL: rtl))
+            drawNote(s.item.text, in: valueRect, alignment: TextDraw.trailingAlignment(isRTL: rtl), font: DS.Font.headerDetail)
             if i < rows - 1 { drawHairline(x: row.minX, y: row.minY, width: row.width, height: 0.5, color: DS.Color.popupRule) }
         }
-        if overview, cards.count > 4 { drawNote(L10n.shared.text("settings.preview.more", cards.count - 4), in: NSRect(x: panel.maxX - 74, y: panel.minY + 1, width: 68, height: 12), alignment: .right, font: DS.Font.edgeStripLabel) }
+        if overview, cards.count > 4 {
+            let moreRect = TextDraw.flipRect(NSRect(x: panel.maxX - 74, y: panel.minY + 1, width: 68, height: 12), in: panel, isRTL: rtl)
+            drawNote(L10n.shared.text("settings.preview.more", cards.count - 4), in: moreRect, alignment: TextDraw.trailingAlignment(isRTL: rtl), font: DS.Font.edgeStripLabel)
+        }
     }
 }
 
@@ -218,12 +242,12 @@ final class ThemePreviewCard: SettingsPreviewView {
     override func drawSchematic(in rect: NSRect) {
         let inset = rect.insetBy(dx: 16, dy: 12), c = DS.Color.data
         guard inset.width > 240, inset.height > 80 else { return }
-        let left = NSRect(x: inset.minX, y: inset.minY, width: floor((inset.width - 16) * 0.60), height: inset.height), inner = left.insetBy(dx: 14, dy: 14)
+        let left = TextDraw.flipRect(NSRect(x: inset.minX, y: inset.minY, width: floor((inset.width - 16) * 0.60), height: inset.height), in: inset, isRTL: isRTL), inner = left.insetBy(dx: 14, dy: 14)
         drawPanel(left)
-        drawNote("CPU · \(L10n.shared.text("settings.schematic.user")) / \(L10n.shared.text("settings.schematic.system"))", in: NSRect(x: inner.minX, y: inner.maxY - 14, width: inner.width, height: 14))
+        drawNote("CPU · \(L10n.shared.text("settings.schematic.user")) / \(L10n.shared.text("settings.schematic.system"))", in: NSRect(x: inner.minX, y: inner.maxY - 14, width: inner.width, height: 14), alignment: TextDraw.leadingAlignment(isRTL: isRTL))
         BarPlotDraw.drawStacked(layout: Self.plots.stacked, series: [(0, c(.primary)), (1, c(.secondary))], scale: 1, in: NSRect(x: inner.minX, y: inner.minY + 52, width: inner.width, height: inner.height - 72), isFlipped: false)
         for (i, (r, f)) in [(ColorRole.primary, 0.72), (.secondary, 0.48), (.tertiary, 0.30), (.accent, 0.62)].enumerated() { drawDial(center: NSPoint(x: inner.minX + 18 + CGFloat(i) * 52, y: inner.minY + 20), diameter: 34, fraction: f, color: c(r)) }
-        let right = NSRect(x: left.maxX + 16, y: inset.minY, width: inset.width - left.width - 16, height: inset.height)
+        let right = TextDraw.flipRect(NSRect(x: inset.minX + left.width + 16, y: inset.minY, width: inset.width - left.width - 16, height: inset.height), in: inset, isRTL: isRTL)
         drawPanel(right)
         BarPlotDraw.drawMirrored(layout: Self.plots.mirrored, in: right.insetBy(dx: 12, dy: 12), upScale: 1, downScale: 1, upColor: c(.secondary), downColor: c(.primary), isFlipped: false)
     }

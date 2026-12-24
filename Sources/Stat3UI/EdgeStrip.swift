@@ -28,7 +28,8 @@ final class EdgeStripController {
 
     private(set) var hasPlaced = false
     private var snapshot: AppSnapshot = .empty, isPaused = false, hovered = false
-    private(set) var hoverWork: DispatchWorkItem?, longPressWork: DispatchWorkItem?
+    nonisolated(unsafe) private(set) var hoverWork: DispatchWorkItem?
+    nonisolated(unsafe) private(set) var longPressWork: DispatchWorkItem?
     private var drag: DragSession?, pendingPlacement: (edge: EdgeStripEdge, offset: Double)?
     private var canAutoReposition: Bool { panel.isVisible && !isBusy }
     private var pointerInside: Bool { panel.frame.contains(NSEvent.mouseLocation) }
@@ -41,7 +42,10 @@ final class EdgeStripController {
         applyAutoHideInFullScreen(autoHideInFullScreen)
         setScreenObserver(active: true)
     }
-    isolated deinit { teardown(hidePanel: false) }
+    deinit {
+        hoverWork?.cancel()
+        longPressWork?.cancel()
+    }
 
     func setDropHighlighted(_ highlighted: Bool) { content.isLifted = highlighted }
     func applyTheme() { content.applyTheme() }
@@ -468,7 +472,7 @@ final class EdgeStripContentView: NSView {
 @MainActor
 final class EdgeStripItem: NSView {
     let value = NSTextField(labelWithString: MetricFormatter.missing), label = NSTextField(labelWithString: "")
-    static let valueHeight: CGFloat = 12, labelHeight: CGFloat = 9
+    static let valueHeight: CGFloat = 16, labelHeight: CGFloat = 13
     static var size: NSSize { NSSize(width: DS.Metrics.edgeStripRing, height: DS.Metrics.edgeStripItemHeight) }
     static var valueTop: CGFloat { labelHeight + 2 }
     override var isOpaque: Bool { false }
@@ -484,7 +488,7 @@ final class EdgeStripItem: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.valueIndicator)
         setAccessibilityValue(MetricFormatter.missing)
-        (value.font, value.isHidden, value.alignment, value.textColor) = (DS.Font.edgeStripValue, valueHidden, .center, ink.value)
+        (value.font, value.isHidden, value.alignment, value.textColor, value.lineBreakMode, value.maximumNumberOfLines) = (DS.Font.edgeStripValue, valueHidden, .center, ink.value, .byTruncatingTail, 1)
         (label.font, label.alignment, label.textColor, label.lineBreakMode, label.maximumNumberOfLines) = (DS.Font.edgeStripLabel, .center, ink.secondary, .byTruncatingTail, 1)
         [value, label].forEach(addSubview)
     }

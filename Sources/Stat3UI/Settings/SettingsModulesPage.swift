@@ -166,9 +166,17 @@ extension SettingsPageView {
 
         let searchTitle = L10n.shared.text("settings.modules.filter.search")
         let searchField = makeSmallSearchField(placeholder: searchTitle, value: catalogSearch[module] ?? "")
-        (searchField.delegate, searchField.font) = (self, DS.Font.listRow)
+        (searchField.delegate, searchField.font, searchField.translatesAutoresizingMaskIntoConstraints) = (self, DS.Font.listRow, false)
         searchField.setAccessibilityLabel(searchTitle)
-        searchField.pin(width: 200)
+        searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let preferredSearchWidth = searchField.widthAnchor.constraint(equalToConstant: 200)
+        preferredSearchWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 110),
+            searchField.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
+            preferredSearchWidth,
+        ])
         bindAction(searchField, key: "catalog.search") { [weak self] sender in
             guard let self, let field = sender as? NSSearchField, (self.catalogSearch[module] ?? "") != field.stringValue else { return }
             self.catalogSearch[module] = field.stringValue
@@ -182,14 +190,15 @@ extension SettingsPageView {
                 Self.setMembership([module], included: on, in: &page.showAllCatalogs)
                 page.controller?.refreshInPlace()
             }
+            let showAllLabel = makeSettingsLabel(title, color: DS.Color.secondaryLabel)
+            [toggle as NSView, showAllLabel].forEach { $0.lockPriorities(for: .horizontal) }
             showAllSwitch = toggle
-            views += [toggle, makeSettingsLabel(title, color: DS.Color.secondaryLabel)]
+            views += [toggle, showAllLabel]
         }
-        views += [
-            makeSettingsSpacer(),
-            actionButton("settings.modules.filter.selectAll", id: "catalog.selectAll") { setVisibility(ids, true) },
-            actionButton("settings.modules.filter.selectNone", id: "catalog.selectNone") { setVisibility(ids, false) },
-        ]
+        let selectAllButton = actionButton("settings.modules.filter.selectAll", id: "catalog.selectAll") { setVisibility(ids, true) }
+        let selectNoneButton = actionButton("settings.modules.filter.selectNone", id: "catalog.selectNone") { setVisibility(ids, false) }
+        [selectAllButton, selectNoneButton].forEach { $0.lockPriorities(for: .horizontal) }
+        views += [makeSettingsSpacer(), selectAllButton, selectNoneButton]
         let filterStack = makeSettingsStack(views, spacing: 8)
         filterStack.setCustomSpacing(12, after: searchField)
         if let showAllSwitch { filterStack.setCustomSpacing(6, after: showAllSwitch) }

@@ -30,9 +30,11 @@ extension ModulePanelView {
         guard case .processes(let sort, let limit) = row.content else { return [] }
         return ProcessSample.top(processes ?? [], by: sort, count: limit)
     }
+    static let processRowPitch: CGFloat = 18
+
     func processCardHeight(sort: ProcessSample.Sort, count: Int) -> CGFloat {
-        let layout = processLayout(sort: sort), rowStep: CGFloat = sort == .cpu ? 16 : (sort == .memory ? 15.8 : 15.6)
-        return layout.top + 20 + CGFloat(count) * rowStep + layout.bottom
+        let layout = processLayout(sort: sort)
+        return layout.top + 20 + CGFloat(count) * Self.processRowPitch + layout.bottom
     }
     func processLayout(sort: ProcessSample.Sort) -> (top: CGFloat, bottom: CGFloat) { sort == .cpu ? (8, 8) : (6, 6) }
 
@@ -43,7 +45,7 @@ extension ModulePanelView {
         var gap: CGFloat { 6 }
         var totalWidth: CGFloat { valueWidth * CGFloat(count) + gap * CGFloat(count - 1) }
         @MainActor func valueRect(index: Int, in content: NSRect, isRTL: Bool = false) -> NSRect {
-            TextDraw.flipRect(NSRect(x: content.maxX - totalWidth + CGFloat(index) * (valueWidth + gap), y: content.minY, width: valueWidth, height: 16), in: content, isRTL: isRTL)
+            TextDraw.flipRect(NSRect(x: content.maxX - totalWidth + CGFloat(index) * (valueWidth + gap), y: content.minY, width: valueWidth, height: max(16, min(content.height, ModulePanelView.processRowPitch))), in: content, isRTL: isRTL)
         }
     }
 
@@ -134,22 +136,22 @@ extension ModulePanelView {
             }
         }
         guard !lines.isEmpty else { return }
-        let valuesW = columns.totalWidth, pitch = max(1, (frame.height - layout.top - 20 - layout.bottom) / CGFloat(lines.count))
+        let valuesW = columns.totalWidth, rowH = Self.processRowPitch, pitch = max(1, (frame.height - layout.top - 20 - layout.bottom) / CGFloat(lines.count))
         for (idx, sample) in lines.enumerated() {
-            let line = NSRect(x: content.minX, y: content.minY + layout.top + 20 + CGFloat(idx) * pitch, width: content.width, height: 16)
+            let line = NSRect(x: content.minX, y: content.minY + layout.top + 20 + CGFloat(idx) * pitch, width: content.width, height: rowH)
             var nameX = line.minX
             let presentation = Self.processPresentation(for: sample)
             if let icon = presentation.icon {
                 let side = Self.processIconSize
-                icon.draw(in: mirror(NSRect(x: line.minX, y: line.minY + 8 - side / 2, width: side, height: side), in: line))
+                icon.draw(in: mirror(NSRect(x: line.minX, y: line.midY - side / 2, width: side, height: side), in: line))
                 nameX += side + 4.5
             }
-            drawText(presentation.displayName, in: NSRect(x: nameX, y: line.minY, width: max(0, line.maxX - nameX - valuesW - 6), height: 16), container: line, font: DS.Font.listRow)
+            drawText(presentation.displayName, in: NSRect(x: nameX, y: line.minY, width: max(0, line.maxX - nameX - valuesW - 6), height: rowH), container: line, font: DS.Font.listRow, verticallyCentered: true)
             let values = columns == .readWrite
                 ? [Self.processRate(sample.diskReadBytesPerSecond), Self.processRate(sample.diskWrittenBytesPerSecond)]
                 : [processValue(sample, sort: sort)]
             for (i, value) in values.enumerated() {
-                drawText(value, in: columns.valueRect(index: i, in: line), container: line, font: DS.Font.processValue, edge: .trailing)
+                drawText(value, in: columns.valueRect(index: i, in: line), container: line, font: DS.Font.processValue, edge: .trailing, verticallyCentered: true)
             }
         }
     }
@@ -158,12 +160,13 @@ extension ModulePanelView {
     private static let processIconSize: CGFloat = 15
 
     static func processRate(_ value: Double?) -> String {
-        guard let value, value.isFinite, value > 0 else { return "–" }
+        guard let value, value.isFinite, value > 0 else { return MetricFormatter.missing }
+        let formatter = MetricFormatter.shared
         return switch value {
-        case 1e9...: String(format: "%.1fG", value / 1e9)
-        case 1e6...: String(format: "%.1fM", value / 1e6)
-        case 1e3...: "\(Int((value / 1e3).rounded()))K"
-        default: "\(Int(value.rounded()))B"
+        case 1e9...: "\(formatter.string(value: value / 1e9, format: .number(fractionDigits: 1)))G"
+        case 1e6...: "\(formatter.string(value: value / 1e6, format: .number(fractionDigits: 1)))M"
+        case 1e3...: "\(formatter.string(value: value / 1e3, format: .number(fractionDigits: 0)))K"
+        default: "\(formatter.string(value: value, format: .number(fractionDigits: 0)))B"
         }
     }
     func processValue(_ sample: ProcessSample, sort: ProcessSample.Sort) -> String {

@@ -144,11 +144,11 @@ extension SettingsPageView {
 
     private func offsetSliderRow(onChange: @escaping (Double) -> Void) -> NSView {
         let title = L10n.shared.text("settings.edge.offset"), clamped = UserSettings.clampedEdgeStripOffset(settings.edgeStripOffset)
-        let slider = NSSlider(), percent = makeSettingsLabel(Self.formattedEdgeOffset(clamped), font: DS.Font.note, color: DS.Color.secondaryLabel)
+        let slider = NSSlider(), percent = makeSettingsLabel(Self.formattedEdgeOffset(clamped), font: DS.Font.headerDetail, color: DS.Color.secondaryLabel)
         (slider.minValue, slider.maxValue, slider.doubleValue, slider.isContinuous, slider.numberOfTickMarks, slider.tickMarkPosition, slider.allowsTickMarkValuesOnly) = (0, 1, clamped, true, 3, .below, false)
         slider.setAccessibilityLabel(title)
         slider.pin(width: 160)
-        percent.alignment = .right
+        percent.alignment = TextDraw.trailingAlignment(isRTL: isRTL)
         percent.pin(width: 38)
         bindAction(slider, key: "settings.edge.offset") { sender in
             guard let slider = sender as? NSSlider else { return }
@@ -158,7 +158,10 @@ extension SettingsPageView {
         syncControl(slider) { [weak percent] page, slider in
             let target = UserSettings.clampedEdgeStripOffset(page.settings.edgeStripOffset), text = Self.formattedEdgeOffset(target)
             if slider.doubleValue != target { slider.doubleValue = target }
-            if let percent, percent.stringValue != text { percent.stringValue = text }
+            if let percent {
+                percent.alignment = TextDraw.trailingAlignment(isRTL: page.isRTL)
+                if percent.stringValue != text { percent.stringValue = text }
+            }
         }
         return makeInsetRow(makeSettingsStack([makeSettingsLabel(title), makeSettingsSpacer(), slider, percent]))
     }

@@ -179,6 +179,26 @@ final class DockTileView: NSView {
         }
     }
 
+    /// Non-overlapping title (above) and value (below) rectangles in unflipped row coordinates.
+    static func dualTextRects(in rect: NSRect, textX: CGFloat, textW: CGFloat, labelFont: NSFont, valueFont: NSFont) -> (title: NSRect, value: NSRect) {
+        let naturalLabelH = max(ceil(TextDraw.size("Ag", font: labelFont).height), ceil(labelFont.ascender - labelFont.descender))
+        let naturalValueH = max(ceil(TextDraw.size("88%", font: valueFont).height), ceil(valueFont.ascender - valueFont.descender))
+        let gap: CGFloat = rect.height >= naturalLabelH + naturalValueH + 2 ? 1 : 0
+        let sum = naturalLabelH + naturalValueH
+        let (labelH, valueH): (CGFloat, CGFloat) = sum + gap <= rect.height
+            ? (naturalLabelH, naturalValueH)
+            : {
+                let scale = sum > 0 ? max(0, rect.height - gap) / sum : 0
+                return (naturalLabelH * scale, naturalValueH * scale)
+            }()
+        let blockH = labelH + gap + valueH
+        let valueMinY = rect.minY + max(0, (rect.height - blockH) / 2)
+        return (
+            title: NSRect(x: textX, y: valueMinY + valueH + gap, width: textW, height: labelH),
+            value: NSRect(x: textX, y: valueMinY, width: textW, height: valueH)
+        )
+    }
+
     /// Two live readings separated by a hairline, each marked with its theme role.
     private func drawDual(in plate: NSRect) {
         let inset = Self.contentInset * canvasScale, content = plate.insetBy(dx: inset, dy: inset)
@@ -193,8 +213,9 @@ final class DockTileView: NSView {
         ] {
             Schematic.fillRect(TextDraw.flipRect(NSRect(x: rect.minX, y: rect.minY + rect.height * 0.22, width: markerWidth, height: rect.height * 0.56), in: rect, isRTL: isRTL), color: DS.Color.data(itemRole))
             let textX = rect.minX + markerWidth + gap, textW = max(8, rect.maxX - textX)
-            TextDraw.draw(itemTitle, in: NSRect(x: textX, y: rect.midY + 1, width: textW, height: labelFont.pointSize * 1.3), mirroredIn: rect, isRTL: isRTL, font: labelFont, color: DS.Color.secondaryLabel, edge: .leading)
-            TextDraw.draw(ReadingText.value(for: itemReading?.primary), in: NSRect(x: textX, y: rect.minY + 1, width: textW, height: valueFont.pointSize * 1.4), mirroredIn: rect, isRTL: isRTL, font: valueFont, color: DS.Color.label, edge: .leading)
+            let rects = Self.dualTextRects(in: rect, textX: textX, textW: textW, labelFont: labelFont, valueFont: valueFont)
+            TextDraw.draw(itemTitle, in: rects.title, mirroredIn: rect, isRTL: isRTL, font: labelFont, color: DS.Color.secondaryLabel, edge: .leading)
+            TextDraw.draw(ReadingText.value(for: itemReading?.primary), in: rects.value, mirroredIn: rect, isRTL: isRTL, font: valueFont, color: DS.Color.label, edge: .leading)
         }
     }
 

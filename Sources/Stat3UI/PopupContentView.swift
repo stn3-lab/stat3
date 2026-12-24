@@ -32,7 +32,7 @@ final class PopupContentView: FlippedLeafView {
     var onMoveToSurface: ((Int, SurfaceKind) -> Void)?, onHoverCard: ((Int?) -> Void)?
 
     private var spacing: CGFloat { isEditing ? DS.Metrics.popupEditCardSpacing : DS.Metrics.cardSpacing }
-    private lazy var toolbarStack = makeBarStack(rightInset: DS.Metrics.popupInset + 7.5, spacing: 15)
+    private lazy var toolbarStack = makeBarStack(rightInset: DS.Metrics.popupInset, spacing: 8)
     private var editBarStack: NSStackView?, doneButton: DonePillButton?, removeButtons: [Int: NSButton] = [:], toolbarButtons: [ToolSlot: NSButton] = [:]
     private let systemSettingsMenu = SystemSettingsMenu()
     private var toolsButton: NSButton?, sourceDot: NSView?, cardTracking: NSTrackingArea?, sourceLabel, emptyLabel, noteLabel: NSTextField?
@@ -60,6 +60,11 @@ final class PopupContentView: FlippedLeafView {
             addSubview(entry.view)
         }
         buildToolbar()
+        if rows.isEmpty {
+            let label = Self.makeWrappedLabel(L10n.shared.text(isEditing ? "popup.edit.empty" : "popup.empty"), font: DS.Font.control, color: DS.Color.secondaryLabel, alignment: .center)
+            emptyLabel = label
+            addSubview(label)
+        }
         guard isEditing else { return }
         buildEditingControls()
         registerForDraggedTypes([ControlLibraryPasteboard.type])
@@ -102,9 +107,7 @@ final class PopupContentView: FlippedLeafView {
                 emptyLabel.frame = NSRect(x: inset, y: y + (Self.emptyStateHeight - textHeight) / 2, width: contentWidth, height: textHeight)
                 y += Self.emptyStateHeight
             }
-            toolbarStack.edgeInsets = isRTL
-                ? NSEdgeInsets(top: 0, left: inset + 7.5, bottom: 0, right: inset)
-                : NSEdgeInsets(top: 0, left: inset, bottom: 0, right: inset + 7.5)
+            toolbarStack.edgeInsets = NSEdgeInsets(top: 0, left: inset, bottom: 0, right: inset)
             for (stack, barY) in [(toolbarStack as NSStackView?, y), (isEditing ? editBarStack : nil, y + h)] {
                 stack?.frame = NSRect(x: 0, y: barY, width: bounds.width, height: h)
                 stack?.layoutSubtreeIfNeeded()
@@ -304,15 +307,19 @@ final class PopupContentView: FlippedLeafView {
         (label.alignment, label.preferredMaxLayoutWidth) = (alignment, DS.Metrics.popupWidth - DS.Metrics.popupInset * 2)
         return label
     }
+    private final class BorderlessToolbarButton: NSButton {
+        override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+    }
+
     private func makeButton(
         title: String, action: Selector, tag: Int = 0, symbol: String? = nil, size: CGFloat = 0,
         cornerRadius: CGFloat? = nil, width: CGFloat? = nil, height: CGFloat? = nil, pointSize: CGFloat? = nil, weight: NSFont.Weight = .regular
     ) -> NSButton {
-        let b = NSButton(title: "", target: self, action: action)
-        (b.isBordered, b.tag, b.toolTip) = (false, tag, title)
+        let b = BorderlessToolbarButton(frame: .zero)
+        (b.title, b.target, b.action, b.isBordered, b.bezelStyle, b.tag, b.toolTip) = ("", self, action, false, .regularSquare, tag, title)
         b.setAccessibilityLabel(title)
         if let symbol {
-            (b.contentTintColor, b.imageScaling, b.image) = (DS.Color.secondaryLabel, .scaleProportionallyDown, .sfSymbol(symbol, accessibilityDescription: title, pointSize: pointSize, weight: weight, size: size))
+            (b.contentTintColor, b.imagePosition, b.imageScaling, b.image) = (DS.Color.secondaryLabel, .imageOnly, .scaleProportionallyDown, .sfSymbol(symbol, accessibilityDescription: title, pointSize: pointSize, weight: weight, size: size))
         } else { b.attributedTitle = NSAttributedString(string: title, attributes: [.font: DS.Font.control, .foregroundColor: DS.Color.secondaryLabel]) }
         if let cornerRadius {
             b.wantsLayer = true
@@ -334,11 +341,11 @@ final class PopupContentView: FlippedLeafView {
         dot.pin(width: 6, height: 6)
         label.setContentHuggingPriority(.required, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let tools = makeButton(title: L10n.shared.text("popup.tools"), action: #selector(toolsClicked(_:)), symbol: "wrench.and.screwdriver", size: 14, cornerRadius: 7.5, width: 15, height: 15)
+        let tools = makeButton(title: L10n.shared.text("popup.tools"), action: #selector(toolsClicked(_:)), symbol: "wrench.and.screwdriver", size: 14, cornerRadius: 6, width: 22, height: 22)
         (sourceDot, sourceLabel, toolsButton) = (dot, label, tools)
         let barButtons: [NSButton] = Self.barControls.enumerated().compactMap { index, tool in
             guard tool != .editMenu || !toolRow.hidden.contains(tool) else { return nil }
-            let b = makeButton(title: L10n.shared.text(tool.titleKey), action: #selector(actionClicked(_:)), tag: index, symbol: tool.symbol, size: 15, cornerRadius: 7.5, width: 15, height: 15)
+            let b = makeButton(title: L10n.shared.text(tool.titleKey), action: #selector(actionClicked(_:)), tag: index, symbol: tool.symbol, size: 15, cornerRadius: 6, width: 22, height: 22)
             toolbarButtons[tool] = b
             return b
         }
@@ -374,11 +381,6 @@ final class PopupContentView: FlippedLeafView {
                 Self.applyRemoveBadgeColors(b)
                 removeButtons[entry.cardIndex] = b
             }
-        }
-        if rows.isEmpty {
-            let label = Self.makeWrappedLabel(L10n.shared.text("popup.edit.empty"), font: DS.Font.control, color: DS.Color.secondaryLabel, alignment: .center)
-            emptyLabel = label
-            addSubview(label)
         }
     }
 

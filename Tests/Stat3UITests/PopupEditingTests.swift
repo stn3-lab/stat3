@@ -46,6 +46,16 @@ final class PopupEditingTests: XCTestCase {
         let empty = U.popupContent(rows: [], isEditing: true)
         let label = try XCTUnwrap(U.views(of: NSTextField.self, in: empty).first { $0.stringValue == L10n.shared.text("popup.edit.empty") })
         XCTAssertTrue(label.frame.minY >= 0 && label.frame.height > 0 && label.frame.maxY <= empty.bounds.maxY)
+
+        // Empty popup also displays an explanation outside edit mode, and toolbar buttons use 22pt targets inset 12pt from the trailing edge.
+        let emptyNormal = U.popupContent(rows: [], isEditing: false)
+        let normalLabel = try XCTUnwrap(U.views(of: NSTextField.self, in: emptyNormal).first { $0.stringValue == L10n.shared.text("popup.empty") })
+        XCTAssertTrue(normalLabel.frame.minY >= 0 && normalLabel.frame.height > 0 && normalLabel.frame.maxY <= emptyNormal.bounds.maxY)
+        let quitButton = try XCTUnwrap(U.buttonWithToolTip(ToolSlot.quit.titleKey, in: emptyNormal))
+        let quitInContent = emptyNormal.convert(quitButton.bounds, from: quitButton)
+        XCTAssertEqual(quitButton.frame.width, 22, accuracy: 0.5)
+        XCTAssertEqual(quitButton.frame.height, 22, accuracy: 0.5)
+        XCTAssertEqual(emptyNormal.bounds.maxX - quitInContent.maxX, DS.Metrics.popupInset, accuracy: 1.0)
     }
 
     func testMidDragTeardownClearsDropHighlightAndProxyOnRebuildAndClose() throws {

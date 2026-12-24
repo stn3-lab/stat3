@@ -22,10 +22,15 @@ extension AppSnapshot {
     }
 }
 
+func runOnMain(_ work: @escaping @MainActor @Sendable () -> Void) {
+    if Thread.isMainThread { MainActor.assumeIsolated(work) }
+    else { DispatchQueue.main.async { MainActor.assumeIsolated(work) } }
+}
+
 /// Registers `NotificationCenter` observers and removes them automatically on `removeAll()` or deinit.
 @MainActor
 final class ObserverBag {
-    private var entries: [(NotificationCenter, NSObjectProtocol)] = []
+    nonisolated(unsafe) private var entries: [(NotificationCenter, NSObjectProtocol)] = []
     var count: Int { entries.count }
     var isEmpty: Bool { entries.isEmpty }
     func add(_ name: Notification.Name, center: NotificationCenter = .default, object: Any? = nil, _ handler: @escaping @MainActor () -> Void) {
@@ -38,7 +43,7 @@ final class ObserverBag {
         entries.forEach { $0.0.removeObserver($0.1) }
         entries.removeAll()
     }
-    isolated deinit { removeAll() }
+    deinit { entries.forEach { $0.0.removeObserver($0.1) } }
 }
 
 @MainActor

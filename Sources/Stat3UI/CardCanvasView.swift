@@ -314,11 +314,14 @@ final class HeaderLeafView: FlippedLeafView {
     }
     static func layoutRects(width: CGFloat, y: CGFloat = 0, title: String, primaryText: String? = nil, detail: String, reservesTrailingClearance: Bool) -> (title: NSRect, primary: NSRect?, detail: NSRect) {
         let rect = readingRect(width: width, reservesTrailingClearance: reservesTrailingClearance)
+        let refAscender = (primaryText != nil ? DS.Font.headerReading : DS.Font.body).ascender
+        let titleY = y + max(0, refAscender - DS.Font.body.ascender)
+        let detailY = y + max(0, refAscender - DS.Font.headerDetail.ascender)
         let detailW = min(rect.width, TextDraw.width(detail, font: DS.Font.headerDetail)), leadingW = max(0, rect.width - detailW - 6)
-        let detailRect = NSRect(x: rect.maxX - detailW, y: y, width: detailW, height: 17)
-        guard primaryText != nil else { return (NSRect(x: rect.minX, y: y, width: leadingW, height: 17), nil, detailRect) }
+        let detailRect = NSRect(x: rect.maxX - detailW, y: detailY, width: detailW, height: 15)
+        guard primaryText != nil else { return (NSRect(x: rect.minX, y: titleY, width: leadingW, height: 17), nil, detailRect) }
         let titleW = min(TextDraw.width(title, font: DS.Font.body), leadingW), primaryX = rect.minX + titleW + 8
-        return (NSRect(x: rect.minX, y: y, width: titleW, height: 17), NSRect(x: primaryX, y: y, width: max(0, rect.minX + leadingW - primaryX), height: 17), detailRect)
+        return (NSRect(x: rect.minX, y: titleY, width: titleW, height: 17), NSRect(x: primaryX, y: y, width: max(0, rect.minX + leadingW - primaryX), height: 18), detailRect)
     }
     func update(_ leaf: HeaderLeaf, snapshot: AppSnapshot) {
         let parts: [String] = leaf.readings.compactMap { r in
@@ -332,7 +335,8 @@ final class HeaderLeafView: FlippedLeafView {
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let leaf else { return }
-        let title = L10n.shared.text(leaf.title ?? .literal("")), rects = Self.layoutRects(width: bounds.width, y: leaf.kind == .detail ? 7 : 8, title: title, primaryText: primaryText, detail: detail, reservesTrailingClearance: reservesTrailingClearance)
+        let topY: CGFloat = primaryText != nil ? 6 : (leaf.kind == .detail ? 7 : 8)
+        let title = L10n.shared.text(leaf.title ?? .literal("")), rects = Self.layoutRects(width: bounds.width, y: topY, title: title, primaryText: primaryText, detail: detail, reservesTrailingClearance: reservesTrailingClearance)
         if rects.title.width > 0 { drawText(title, in: rects.title, font: DS.Font.body) }
         if let primaryText, let primaryRect = rects.primary, primaryRect.width > 0 { drawText(primaryText, in: primaryRect, font: DS.Font.headerReading) }
         drawText(detail, in: rects.detail, font: DS.Font.headerDetail, edge: .trailing)
@@ -446,15 +450,21 @@ final class LegendRowView: FlippedLeafView {
         zip(groups, groupFrames()).forEach { drawLegendEntry(dot: $1.dot, labelRect: $1.label, valueRect: $1.value, color: DS.Color.data($0.role), label: $0.label, value: $0.value, labelColor: DS.Color.secondaryLabel) }
     }
     func groupFrames() -> [(dot: NSRect, label: NSRect, value: NSRect)] {
-        let content = popupContentRect, dot = DS.Metrics.legendDot, gap: CGFloat = 4, groupGap: CGFloat = 16
-        guard let last = groups.last, content.width > 0 else { return [] }
-        let natural: (Group) -> CGFloat = { dot + gap + $0.labelW + gap + $0.valueW }
-        let lastW = natural(last), lastX = max(content.minX, content.maxX - lastW), firstW = natural(groups[0])
-        let share = groups.count > 2 ? max(0, lastX - groupGap - content.minX - firstW) / CGFloat(groups.count - 2) : 0
+        let content = popupContentRect, dot = DS.Metrics.legendDot, gap: CGFloat = 4
+        guard !groups.isEmpty, content.width > 0 else { return [] }
+        let count = groups.count, gaps = CGFloat(max(0, count - 1))
+        let baseGap: CGFloat = count <= 2 ? 16 : 8
+        let effectiveGap = gaps > 0 ? min(baseGap, content.width * 0.25 / gaps) : 0
+        let colW = max(0, (content.width - effectiveGap * gaps) / CGFloat(count))
         return groups.enumerated().map { i, g in
-            let (x, w): (CGFloat, CGFloat) = i == groups.count - 1 ? (lastX, lastW) : i == 0 ? (content.minX, firstW) : (content.minX + firstW + groupGap + CGFloat(i - 1) * share, share)
-            let valX = max(x + dot + gap + g.labelW + gap, x + w - g.valueW)
-            return (mirror(NSRect(x: x, y: 6, width: dot, height: dot)), mirror(NSRect(x: x + dot + gap, y: 2, width: g.labelW + 2, height: 17)), mirror(NSRect(x: valX, y: 2, width: g.valueW, height: 17)))
+            let x = content.minX + CGFloat(i) * (colW + effectiveGap)
+            let valW = max(0, min(ceil(g.valueW), colW - dot - gap))
+            let valX = x + colW - valW
+            let labelX = x + dot + gap
+            let labelW = max(0, valX - gap - labelX)
+            return (mirror(NSRect(x: x, y: 6, width: dot, height: dot)),
+                    mirror(NSRect(x: labelX, y: 2, width: labelW, height: 17)),
+                    mirror(NSRect(x: valX, y: 2, width: valW, height: 17)))
         }
     }
 }

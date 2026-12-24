@@ -157,13 +157,14 @@ public final class RingChartView: ChartView {
         let noteHeight = min(14, max(0, bounds.height))
         return NSRect(x: bounds.minX, y: min(bounds.maxY - noteHeight, max(bounds.minY, bounds.midY - 27)), width: bounds.width, height: noteHeight)
     }
-    /// Ring value type scale (`0.20 × diameter + 7`, capped at 30), shrunk to clear the tick ring.
+    /// Ring value type scale (`0.20 × diameter + 7`, capped at 30), smoothly shrunk to clear the tick ring.
     public static func ringValueFont(diameter: CGFloat, text: String, style: ChartStyle = DS.chartStyle) -> NSFont {
         let base = min(30, diameter * 0.20 + 7)
         let tick = style.tickCount(diameter: diameter) > 0 ? style.tickLength(diameter: diameter) + style.tickWidth(diameter: diameter) / 2 : (diameter >= 90 ? 6 : (diameter >= 60 ? 3 : 2.5))
-        let available = max(8, min(diameter * 0.92, diameter - 2 * tick) * 0.96), size = text.count > 4 ? base * 0.6 : base
-        let measured = TextDraw.size(text, font: DS.Font.ringValue(size: size)).width
-        return DS.Font.ringValue(size: max(8, measured > available ? size * (available / measured) : size))
+        let available = max(8, min(diameter * 0.92, diameter - 2 * tick) * 0.96)
+        let measured = TextDraw.size(text, font: DS.Font.ringValue(size: base)).width
+        let fitted = measured > available ? base * (available / measured) : base
+        return DS.Font.ringValue(size: max(8, fitted))
     }
     /// Splits a trailing `%` so it draws at 64% of the number's point size.
     public static func ringValueRuns(text: String, font: NSFont) -> [(text: String, font: NSFont)] {

@@ -19,7 +19,8 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
     static let moduleDisplayOrder: [PopupModule] = [.cpu, .gpu, .memory, .disk, .network, .power, .sensors]
 
     weak var controller: SettingsWindowController?
-    var settings = UserSettings.factory, metricPickerPopover: NSPopover?
+    var settings = UserSettings.factory
+    nonisolated(unsafe) var metricPickerPopover: NSPopover?
     var showsDiagnostics = false, showsOTLPGuide = false
     var catalogSearch: [PopupModule: String] = [:], showAllCatalogs: Set<PopupModule> = []
     var edgeDemoBeat: EdgeDemoBeat = .hover, loginItemError: (status: LoginItemStatus, message: String)?
@@ -44,7 +45,13 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
         super.init(frame: frameRect)
         stack.pinEdges(to: self, top: 44, leading: 20, bottom: nil, trailing: 20)
     }
-    isolated deinit { closeMetricPickerPopover() }
+    deinit {
+        guard let popover = metricPickerPopover else { return }
+        runOnMain {
+            popover.animates = false
+            popover.close()
+        }
+    }
 
     func closeMetricPickerPopover() {
         guard let popover = metricPickerPopover else { return }
@@ -157,7 +164,13 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
         addPlate(rows)
         if let note { addNote(note) }
     }
-    func addPlate(_ rows: [NSView]) { if !rows.isEmpty { addSectionView(GroupPlateView(rows: rows), header: .plain) } }
+    func addPlate(_ rows: [NSView]) {
+        guard !rows.isEmpty else { return }
+        if let previous = stack.arrangedSubviews.last, previous is GroupPlateView {
+            stack.setCustomSpacing(12, after: previous)
+        }
+        addSectionView(GroupPlateView(rows: rows), header: .plain)
+    }
     func addWide(_ view: NSView, height: CGFloat? = nil) {
         if let height { view.pin(height: height) }
         addSectionView(view, header: .wide)
@@ -371,7 +384,15 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
                 self?.runBackupPanel(open: true, failedKey: "settings.configuration.importFailed") { try self?.importConfiguration(from: $0) }
             },
             actionButton("settings.configuration.reset", id: "general.reset") { [weak self] in
-                self?.applyConfiguration(.factory, .factory, status: "settings.configuration.resetDone") { $0.onResetConfiguration?() }
+                guard let self else { return }
+                self.confirmDestructiveAction(DestructiveConfirmation(
+                    title: L10n.shared.text("settings.configuration.reset.confirmTitle"),
+                    message: L10n.shared.text("settings.configuration.reset.confirmMessage"),
+                    confirmTitle: L10n.shared.text("settings.configuration.reset.confirmAction"),
+                    cancelTitle: L10n.shared.text("settings.confirm.cancel")
+                )) { [weak self] in
+                    self?.applyConfiguration(.factory, .factory, status: "settings.configuration.resetDone") { $0.onResetConfiguration?() }
+                }
             },
         ]), wrapsDetail: true)
         addSection("settings.group.configuration", rows: [configurationRow])
@@ -428,4 +449,75 @@ final class SettingsPageView: FlippedLeafView, NSSearchFieldDelegate {
         controller.applySettings(pinned)
         controller.setBackupStatus(status)
     }
+
+    func confirmDestructiveAction(_ confirmation: DestructiveConfirmation, perform: @escaping @MainActor () -> Void) {
+        let finish: @MainActor (Bool) -> Void = { confirmed in if confirmed { perform() } }
+        if let hook = controller?.confirmDestructiveAction {
+            return hook(confirmation, window ?? controller?.window, finish)
+        }
+        if WindowPresentation.isTestHost { return finish(true) }
+        Self.presentConfirmationSheet(confirmation, on: window ?? controller?.window, completion: finish)
+    }
+
+    static func makeConfirmationSheet(_ confirmation: DestructiveConfirmation, onFinish: @escaping @MainActor (Bool) -> Void) -> NSPanel {
+        ConfirmationSheetPanel(confirmation: confirmation, onFinish: onFinish)
+    }
+
+    private static func presentConfirmationSheet(_ confirmation: DestructiveConfirmation, on hostWindow: NSWindow?, completion: @escaping @MainActor (Bool) -> Void) {
+        var resolved = false
+        weak var sheetRef: NSPanel?
+        let sheet = makeConfirmationSheet(confirmation) { [weak hostWindow] confirmed in
+            guard !resolved else { return }
+            resolved = true
+            let response: NSApplication.ModalResponse = confirmed ? .OK : .cancel
+            if let hostWindow, hostWindow.isVisible, let sheet = sheetRef {
+                hostWindow.endSheet(sheet, returnCode: response)
+            } else {
+                sheetRef?.orderOut(nil)
+                NSApp.stopModal(withCode: response)
+            }
+        }
+        sheetRef = sheet
+        if let hostWindow, hostWindow.isVisible {
+            hostWindow.beginSheet(sheet) { response in
+                MainActor.assumeIsolated { completion(response == .OK) }
+            }
+        } else {
+            let response = NSApp.runModal(for: sheet)
+            sheet.orderOut(nil)
+            completion(response == .OK)
+        }
+    }
+}
+
+@MainActor
+private final class ConfirmationSheetPanel: NSPanel {
+    private let onFinish: @MainActor (Bool) -> Void
+
+    init(confirmation: DestructiveConfirmation, onFinish: @escaping @MainActor (Bool) -> Void) {
+        self.onFinish = onFinish
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 340, height: 152), styleMask: [.titled], backing: .buffered, defer: false)
+        (isReleasedWhenClosed, backgroundColor) = (false, DS.Color.settingsWindowBackground)
+
+        let title = makeSettingsLabel(confirmation.title, font: DS.Font.settingsGroup, wrapping: true, lines: 0)
+        let message = makeSettingsLabel(confirmation.message, font: DS.Font.body, color: DS.Color.secondaryLabel, wrapping: true, lines: 0)
+        let cancel = NSButton(title: confirmation.cancelTitle, target: self, action: #selector(cancelPressed))
+        let confirm = NSButton(title: confirmation.confirmTitle, target: self, action: #selector(confirmPressed))
+        (cancel.bezelStyle, cancel.keyEquivalent, confirm.bezelStyle, confirm.hasDestructiveAction) = (.rounded, "\u{1b}", .rounded, true)
+        cancel.setAccessibilityIdentifier("settings.confirm.cancel")
+        confirm.setAccessibilityIdentifier("settings.confirm.destructive")
+
+        let buttons = makeSettingsStack([makeSettingsSpacer(), cancel, confirm], spacing: 8)
+        let body = FlippedStackView.vertical(views: [title, message, buttons], spacing: 10)
+        body.setCustomSpacing(16, after: message)
+        let container = FlippedLeafView(frame: NSRect(x: 0, y: 0, width: 340, height: 152))
+        body.pinEdges(to: container, top: 18, leading: 20, bottom: 18, trailing: 20)
+        NSLayoutConstraint.activate([title, message, buttons].map { $0.widthAnchor.constraint(equalTo: body.widthAnchor) })
+        contentView = container
+        container.layoutSubtreeIfNeeded()
+        setContentSize(NSSize(width: 340, height: max(136, ceil(container.fittingSize.height))))
+    }
+
+    @objc private func cancelPressed() { onFinish(false) }
+    @objc private func confirmPressed() { onFinish(true) }
 }

@@ -375,4 +375,30 @@ final class MenuBarStripTests: XCTestCase {
             XCTAssertTrue(iconInk > 0 && iconInk < fullInk)
         }
     }
+
+    func testIntegerWidthsAndTrailingAnchorWhenReservedExceedsMeasured() throws {
+        let snap = cpuSnap(0.09, extra: [s(M.networkIO, 120_000, ["direction": "transmit"]), s(M.networkIO, 250_000, ["direction": "receive"])])
+        for mode in MenuBarMode.allCases {
+            for presentation in MenuBarPresentation.allCases {
+                let width = ladderWidth(cpuBinding, snapshot: snap, mode: mode, presentation)
+                XCTAssertEqual(width, ceil(width), accuracy: 0.0001, "\(mode) at \(presentation) must use integer width")
+            }
+        }
+        let cpuCard = U.card(M.cpuUtilization), reserved: CGFloat = 44
+        let narrow = try stripImage(cpuCard, mode: .value, snapshot: cpuSnap(0.09), reservedWidths: [cpuCard.id: reserved])
+        XCTAssertEqual(narrow.size.width, reserved, accuracy: 0.001)
+        let rightRect = MenuBarStrip.cellRect(for: .text("9%", .right), originX: 10, width: 16, layout: reserved, height: 18)
+        let leftRect = MenuBarStrip.cellRect(for: .text("CPU", .left), originX: 10, width: 16, layout: reserved, height: 18)
+        let graphRect = MenuBarStrip.cellRect(for: .graph(.bars, width: 40, trailing: "9%", mirrored: false, layers: []), originX: 10, width: 56, layout: 70, height: 18)
+        XCTAssertEqual(rightRect.maxX, 10 + reserved, accuracy: 0.001)
+        XCTAssertEqual(leftRect.maxX, 10 + 16, accuracy: 0.001)
+        XCTAssertEqual(graphRect.maxX, 10 + 70, accuracy: 0.001)
+
+        // Pixels of a right-aligned narrow reading stay anchored to the trailing edge of the reserved slot.
+        let bmp = try U.bitmap(narrow), scale = CGFloat(bmp.pixelsWide) / narrow.size.width
+        let leftHalfInk = U.opaquePixelCount(in: bmp, xRange: 0..<Int(16 * scale))
+        let rightHalfInk = U.opaquePixelCount(in: bmp, xRange: Int(24 * scale)..<bmp.pixelsWide)
+        XCTAssertEqual(leftHalfInk, 0)
+        XCTAssertGreaterThan(rightHalfInk, 0)
+    }
 }

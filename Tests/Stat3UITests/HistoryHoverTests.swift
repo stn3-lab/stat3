@@ -39,6 +39,10 @@ final class HistoryHoverTests: XCTestCase {
         // Hover box stays above maxY (clearing the paired legend below the plot).
         let clamped = hoverLayout(x: 80, y: 60, width: 90, in: NSRect(x: 10, y: 50, width: 200, height: 50), minY: 34, maxY: 110)
         XCTAssertTrue(clamped.box.maxY <= 110 && clamped.box.minY >= 34)
+
+        // Hover readout values use tabular digits so digits do not jitter across samples.
+        XCTAssertEqual(TextDraw.size("11.1%", font: HistoryPanelView.hoverValueFont).width,
+                       TextDraw.size("88.8%", font: HistoryPanelView.hoverValueFont).width, accuracy: 0.01)
     }
 
     func testLegendColumnsKeepColGapAndMouseMovedOutsideChartRectSkipsRepaint() throws {

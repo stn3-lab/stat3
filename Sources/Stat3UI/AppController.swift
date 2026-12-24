@@ -19,11 +19,12 @@ public final class AppController {
     private(set) var snapshot: AppSnapshot
     private(set) var coordinator: AppCoordinator?
     private weak var localSource: LocalSystemSource?, otlpReceiver: OTLPReceiver?
-    private(set) var restartTask: Task<Void, Never>?
+    nonisolated(unsafe) private(set) var restartTask: Task<Void, Never>?
     private var coordinatorCommandTask: Task<Void, Never>?, pendingStopTask: Task<Void, Never>?
-    private var languageRebuildWork: DispatchWorkItem?
+    nonisolated(unsafe) private var languageRebuildWork: DispatchWorkItem?
     /// One-shot timer armed strictly for the nearest upcoming `Freshness.staleAfter` deadline.
-    private(set) var freshnessTimer: Timer?, appearanceObservation: NSKeyValueObservation?
+    nonisolated(unsafe) private(set) var freshnessTimer: Timer?
+    nonisolated(unsafe) private(set) var appearanceObservation: NSKeyValueObservation?
     let observers = ObserverBag()
     private static let powerPairs: [(suspend: Notification.Name, resume: Notification.Name)] = [
         (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification),
@@ -72,7 +73,15 @@ public final class AppController {
         surfaces.onVisibilityChange = { [weak self] in self?.updateCollectionDemand() }
     }
 
-    isolated deinit { cancelTimersAndObservers() }
+    deinit {
+        languageRebuildWork?.cancel()
+        restartTask?.cancel()
+        appearanceObservation?.invalidate()
+        if let timer = freshnessTimer {
+            nonisolated(unsafe) let target = timer
+            runOnMain { target.invalidate() }
+        }
+    }
 
     private func cancelTimersAndObservers() {
         languageRebuildWork?.cancel()

@@ -115,6 +115,7 @@ public enum DS {
 
         // MARK: Seamless sheet
         public static let popupRule = ink(0.098), cardHoverFill = ink(0.055), hoverRule = neutral(dark: 0.85, light: 0.35, highContrastDark: 0.95, highContrastLight: 0.15)
+        public static let hoverBoxRim = dynamic(dark: NSColor.white.withAlphaComponent(0.18), light: NSColor.clear, hcDark: { NSColor.white.withAlphaComponent(0.55) }, hcLight: { NSColor.black.withAlphaComponent(0.45) })
         /// Unlit ring track: dark ink so it never reads as a bright halo on dark popups.
         public static let ringTrack = dynamic(dark: NSColor(white: 0, alpha: 0.36), light: NSColor(white: 0, alpha: 0.10), hcDark: { NSColor(white: 0, alpha: 0.62) }, hcLight: { NSColor(white: 0, alpha: 0.28) })
 
@@ -174,7 +175,7 @@ public enum DS {
         public static let caption: NSFont = sans(10)
         public static let menuBar: NSFont = digits(9)
         public static let menuBarArrow: NSFont = sans(7, .semibold)
-        public static func ringValue(size: CGFloat) -> NSFont { sans(size, .light) }
+        public static func ringValue(size: CGFloat) -> NSFont { digits(size, .light) }
         public static func scaled(_ font: NSFont, to size: CGFloat) -> NSFont { NSFont(descriptor: font.fontDescriptor, size: size) ?? font }
         public static let sensorDialValue: NSFont = digits(17)
         public static let unitDialValue: NSFont = digits(15)

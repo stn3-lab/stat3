@@ -81,7 +81,8 @@ final class ModulePanelView: FlippedLeafView {
     var expandedSensorGroups: Set<String> = [] { didSet { if expandedSensorGroups != oldValue { invalidateRowFrames() } } }
     var hoveredRow: Int?, hoveredLine: Int?
     var trendViewport: HistoryPanelView?, trendTarget: PanelDetailTarget?, lockedTrend: PanelDetailTarget?, lockedRow: Int?
-    var trendWindow: HistoryWindow, trendFetcher = HistoryFetchScheduler()
+    var trendWindow: HistoryWindow
+    let trendFetcher = HistoryFetchScheduler()
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var historyProvider: (([MetricRef], HistoryWindow) async -> ChartReading)?, historyWindowAvailability: ((HistoryWindow) -> Bool)?
     var onTrendWindowChange: ((HistoryWindow) -> Void)?
@@ -117,7 +118,7 @@ final class ModulePanelView: FlippedLeafView {
         registerForDraggedTypes([ControlLibraryPasteboard.type])
         if showsTrendViewport { buildTrendViewport() }
     }
-    isolated deinit { cancelTrend() }
+    deinit { trendFetcher.task?.cancel() }
     override var isHidden: Bool { didSet { if isHidden { cancelTrend() } } }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
@@ -341,16 +342,39 @@ final class ModulePanelView: FlippedLeafView {
         drawText(title, in: NSRect(x: content.minX, y: top, width: content.width, height: DS.Metrics.readoutLineHeight), container: content, font: DS.Font.sectionHeader, color: DS.Color.secondaryLabel)
         return (content, top + DS.Metrics.readoutLineHeight)
     }
+    static func peakPairLayout(left: (name: String, value: String), right: (name: String, value: String), in rect: NSRect) -> [(name: NSRect, value: NSRect)] {
+        let items = [left, right], gap: CGFloat = 4, colGap: CGFloat = 8
+        let nameWidths = items.map { TextDraw.width($0.name, font: DS.Font.body) }
+        let valueWidths = items.map { TextDraw.width($0.value, font: DS.Font.blockLegendValue) }
+        let naturals = items.indices.map { nameWidths[$0] + gap + valueWidths[$0] }
+        let widths: [CGFloat]
+        if naturals[0] + naturals[1] + colGap <= rect.width {
+            widths = naturals
+        } else {
+            let budget = max(0, rect.width - colGap), half = budget / 2
+            widths = naturals[0] <= half ? [naturals[0], max(0, budget - naturals[0])]
+                : naturals[1] <= half ? [max(0, budget - naturals[1]), naturals[1]] : [half, half]
+        }
+        return items.indices.map { i in
+            let colX = i == 0 ? rect.minX : max(rect.minX, rect.maxX - widths[i]), colW = widths[i]
+            let valW = min(valueWidths[i], max(0, colW))
+            let nameW = max(0, colW - valW - gap)
+            return (name: NSRect(x: colX, y: rect.minY, width: nameW, height: rect.height),
+                    value: NSRect(x: colX + colW - valW, y: rect.minY, width: valW, height: rect.height))
+        }
+    }
+
     func drawMirroredActivitySection(leftTitle: String, rightTitle: String, up: MetricRef, down: MetricRef, upRole: ColorRole, downRole: ColorRole, graph: MirroredGraphStyle, headerOffset: CGFloat, barsTop: CGFloat, barsHeight: CGFloat, peaksGap: CGFloat, in frame: NSRect) {
         let content = contentRect(in: frame), bars = NSRect(x: content.minX, y: content.minY + barsTop, width: content.width, height: max(0, barsHeight))
         let points: (MetricRef) -> [ChartPoint] = { [snapshot] in snapshot.reading(for: $0).primary.flatMap { $0.isAvailable ? $0.points : nil } ?? [] }
         drawMirroredActivity(left: (text(for: up), leftTitle, upRole), right: (text(for: down), rightTitle, downRole), in: content, headerY: content.minY + headerOffset, barsRect: bars, up: points(up), down: points(down), columns: DS.Metrics.usageTimelineColumns, style: graph, rule: .solid(thickness: 1), skipEmptyBars: true, useRawPairScale: true)
         let peaksRect = NSRect(x: content.minX, y: bars.maxY + peaksGap, width: content.width, height: 16)
-        for (i, (label, ref)) in [(leftTitle, up), (rightTitle, down)].enumerated() {
-            let name = "\(L10n.shared.text("history.peak")) \(label)", peak = Self.peakText(for: snapshot.reading(for: ref).primary)
-            let nameW = TextDraw.width(name, font: DS.Font.body), valW = TextDraw.width(peak, font: DS.Font.blockLegendValue), x = i == 0 ? peaksRect.minX : max(peaksRect.minX, peaksRect.maxX - nameW - 4 - valW)
-            drawText(name, in: NSRect(x: x, y: peaksRect.minY, width: nameW + 1, height: 16), container: peaksRect, font: DS.Font.body, color: DS.Color.secondaryLabel)
-            drawText(peak, in: NSRect(x: x + nameW + 4, y: peaksRect.minY, width: valW + 1, height: 16), container: peaksRect, font: DS.Font.blockLegendValue)
+        let peakPrefix = L10n.shared.text("history.peak")
+        let leftItem = (name: "\(peakPrefix) \(leftTitle)", value: Self.peakText(for: snapshot.reading(for: up).primary))
+        let rightItem = (name: "\(peakPrefix) \(rightTitle)", value: Self.peakText(for: snapshot.reading(for: down).primary))
+        for (item, layout) in zip([leftItem, rightItem], Self.peakPairLayout(left: leftItem, right: rightItem, in: peaksRect)) {
+            if layout.name.width > 0 { drawText(item.name, in: layout.name, container: peaksRect, font: DS.Font.body, color: DS.Color.secondaryLabel) }
+            if layout.value.width > 0 { drawText(item.value, in: layout.value, container: peaksRect, font: DS.Font.blockLegendValue, edge: .trailing) }
         }
     }
     static func peakText(for series: ChartSeries?) -> String {

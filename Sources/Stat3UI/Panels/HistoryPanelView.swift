@@ -191,10 +191,13 @@ final class HistoryPanelView: FlippedLeafView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let header = headerRect, titleW = max(0, header.width - rangeButton.fittedWidth - 8)
-        drawText(headerText, in: NSRect(x: header.minX, y: header.minY + 6, width: titleW, height: 16), container: header, font: DS.Font.body, color: headerColor)
-        if let readingText = headerReadingText {
+        let readingText = headerReadingText
+        let topY = header.minY + (readingText != nil ? 5 : 6)
+        let titleY = topY + (readingText != nil ? max(0, DS.Font.headerReading.ascender - DS.Font.body.ascender) : 0)
+        drawText(headerText, in: NSRect(x: header.minX, y: titleY, width: titleW, height: 16), container: header, font: DS.Font.body, color: headerColor)
+        if let readingText {
             let dx = TextDraw.size(headerText, font: DS.Font.body).width + 8
-            drawText(readingText, in: NSRect(x: header.minX + dx, y: header.minY + 6, width: max(0, titleW - dx), height: 16), container: header, font: DS.Font.headerReading)
+            drawText(readingText, in: NSRect(x: header.minX + dx, y: topY, width: max(0, titleW - dx), height: 18), container: header, font: DS.Font.headerReading)
         }
         drawTotals()
         if isPaired { drawLegend() }
@@ -331,6 +334,8 @@ final class HistoryPanelView: FlippedLeafView {
         return rawInterval.isFinite ? max(2, min(rawInterval, window.seconds) * 1.5) : 2
     }
 
+    static let hoverValueFont = DS.Font.blockLegendValue
+
     private func drawHover(in plot: NSRect, start: Date, end: Date, series: [ChartSeries]) {
         guard plot.width > 0, plot.height > 0, let cursor = hoverPoint, plot.contains(cursor) else { return }
         let range = start...end, wanted = start.addingTimeInterval(Double(unitClamp((cursor.x - plot.minX) / plot.width)) * historyWindow.seconds)
@@ -345,24 +350,24 @@ final class HistoryPanelView: FlippedLeafView {
         guard !rows.isEmpty else { return drawRule(cursor.x) }
         if case .stackedBars = chart { rows.reverse() }
         if Self.hoverTimeFormatter.locale != MetricFormatter.currentLocale { Self.hoverTimeFormatter.locale = MetricFormatter.currentLocale }
-        let time = Self.hoverTimeFormatter.string(from: anchor.timestamp), (timeFont, rowFont) = (DS.Font.blockLegendValue, DS.Font.body)
+        let time = Self.hoverTimeFormatter.string(from: anchor.timestamp), (timeFont, labelFont, valueFont) = (Self.hoverValueFont, DS.Font.body, Self.hoverValueFont)
         let timeSize = TextDraw.size(time, font: timeFont), (timeW, timeH) = (ceil(timeSize.width), ceil(timeSize.height))
         let pad: CGFloat = 8, dot: CGFloat = 9, dotStep: CGFloat = 12, timeGap: CGFloat = 6, rowGap: CGFloat = 2, valueGap: CGFloat = 10
-        let maxRowW = rows.map { dotStep + TextDraw.width($0.label, font: rowFont) + valueGap + TextDraw.width($0.value, font: rowFont) }.max() ?? 0
+        let maxRowW = rows.map { dotStep + TextDraw.width($0.label, font: labelFont) + valueGap + TextDraw.width($0.value, font: valueFont) }.max() ?? 0
         let width = min(max(timeW, maxRowW) + pad * 2, max(1, plot.width - DS.Metrics.hoverBoxInset * 2))
-        let rowH = max(dot, ceil(TextDraw.size("0", font: rowFont).height)), minTop = headerRect.maxY + 2, maxBottom = isPaired ? legendRect.minY - 2 : plotBounds.maxY
+        let rowH = max(dot, ceil(TextDraw.size("0", font: labelFont).height), ceil(TextDraw.size("0", font: valueFont).height)), minTop = headerRect.maxY + 2, maxBottom = isPaired ? legendRect.minY - 2 : plotBounds.maxY
         let naturalH = pad * 2 + timeH + timeGap + rowH * CGFloat(rows.count) + rowGap * CGFloat(max(0, rows.count - 1))
         let layout = HistoryHoverLayout(plot: plot, cursor: cursor, boxWidth: width, boxHeight: min(naturalH, max(pad * 2 + timeH, max(0, maxBottom - minTop))), minY: minTop, maxY: maxBottom)
         let box = layout.box, innerW = max(0, box.width - pad * 2), drawTimeW = min(timeW, innerW)
         drawRule(layout.ruleX)
-        fillRounded(box, radius: 7, color: DS.Color.black)
+        Schematic.rounded(box.insetBy(dx: 0.5, dy: 0.5), radius: 7, fill: DS.Color.black, stroke: DS.Color.hoverBoxRim, lineWidth: 1)
         TextDraw.draw(time, in: NSRect(x: box.midX - drawTimeW / 2, y: box.minY + pad, width: drawTimeW, height: timeH), font: timeFont, color: DS.Color.onDarkInk)
         var rowY = box.minY + pad + timeH + timeGap
         for row in rows where rowY + rowH <= box.maxY - pad + 0.5 {
-            let valW = min(TextDraw.width(row.value, font: rowFont), max(0, innerW - dotStep))
+            let valW = min(TextDraw.width(row.value, font: valueFont), max(0, innerW - dotStep))
             drawDot(color: row.color, x: box.minX + pad, y: rowY + (rowH - dot) / 2, size: dot, container: box)
-            drawText(row.label, in: NSRect(x: box.minX + pad + dotStep, y: rowY, width: max(0, innerW - dotStep - valW - valueGap), height: rowH), container: box, font: rowFont, color: DS.Color.onDarkInk)
-            drawText(row.value, in: NSRect(x: box.maxX - pad - valW, y: rowY, width: valW, height: rowH), container: box, font: rowFont, color: DS.Color.onDarkInk, edge: .trailing)
+            drawText(row.label, in: NSRect(x: box.minX + pad + dotStep, y: rowY, width: max(0, innerW - dotStep - valW - valueGap), height: rowH), container: box, font: labelFont, color: DS.Color.onDarkInk)
+            drawText(row.value, in: NSRect(x: box.maxX - pad - valW, y: rowY, width: valW, height: rowH), container: box, font: valueFont, color: DS.Color.onDarkInk, edge: .trailing)
             rowY += rowH + rowGap
         }
     }
@@ -426,7 +431,7 @@ final class HistoryPanelView: FlippedLeafView {
 
     private func drawTotals() {
         guard showsDiskTotals else { return }
-        let top = mainBottom, inset: CGFloat = 12, gap: CGFloat = 16.5, width = max(0, bounds.width - inset * 2)
+        let top = mainBottom, inset = DS.Metrics.historyPlotInset, gap: CGFloat = 16.5, width = max(0, bounds.width - inset * 2)
         guard width > 0 else { return }
         drawHairline(x: inset, y: top, width: width, color: DS.Color.ink(0.12))
         let totalsRect = NSRect(x: inset, y: top + 6, width: width, height: 16), colW = max(0, (width - gap) / 2), text = Self.totalsText(byteTotals)

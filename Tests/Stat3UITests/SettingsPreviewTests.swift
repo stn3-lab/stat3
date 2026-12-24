@@ -47,7 +47,7 @@ final class SettingsPreviewTests: XCTestCase {
     func testTheExpandedPillIsWiderAndBothStayInsideTheSlice() {
         for edge in EdgeStripEdge.allCases {
             let collapsed = EdgePreviewView.stripRect(in: tile, edge: edge, expanded: false), expanded = EdgePreviewView.stripRect(in: tile, edge: edge, expanded: true), vertical = edge != .top
-            U.assertApprox([(vertical ? collapsed.width : collapsed.height, 9), (vertical ? expanded.width : expanded.height, vertical ? 66 : 38)], accuracy: 0.001)
+            U.assertApprox([(vertical ? collapsed.width : collapsed.height, 9), (vertical ? expanded.width : expanded.height, vertical ? EdgePreviewView.expandedVerticalThickness : 38)], accuracy: 0.001)
             for rect in [collapsed, expanded] { U.assertRect(rect, inside: tile) }
         }
     }

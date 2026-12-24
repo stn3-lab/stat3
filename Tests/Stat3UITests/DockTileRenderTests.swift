@@ -39,6 +39,15 @@ final class DockTileRenderTests: XCTestCase {
             XCTAssertTrue(view.plotRect.minY >= plate.minY && view.plotRect.maxY <= plate.maxY)
             let line = NSAttributedString(string: "88%", attributes: [.font: DS.Font.dockTileValue(height: plate.height)])
             XCTAssertGreaterThanOrEqual(plate.maxY - DS.Metrics.dockIconValueTopInset * factor - line.size().height, view.plotRect.maxY - 0.5, "reading must not overlap bars (\(size)pt)")
+
+            // Dual mode title and value rectangles stay inside each row and never overlap.
+            let dualContent = plate.insetBy(dx: 13 * factor, dy: 13 * factor)
+            let rowRect = NSRect(x: dualContent.minX, y: dualContent.minY, width: dualContent.width, height: dualContent.height / 2)
+            let dual = DockTileView.dualTextRects(in: rowRect, textX: rowRect.minX + 6, textW: max(8, rowRect.width - 6),
+                                                  labelFont: DS.Font.dockTileDualLabel(height: plate.height),
+                                                  valueFont: DS.Font.dockTileDualValue(height: plate.height))
+            XCTAssertGreaterThanOrEqual(dual.title.minY, dual.value.maxY - 0.01, "dual value must not overlap title (\(size)pt)")
+            XCTAssertTrue(dual.value.minY >= rowRect.minY - 0.01 && dual.title.maxY <= rowRect.maxY + 0.01, "dual text stays inside row (\(size)pt)")
         }
     }
 

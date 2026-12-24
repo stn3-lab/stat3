@@ -4,7 +4,8 @@ import Stat3Model
 
 @MainActor
 final class StatusItemController: NSObject {
-    private let statusItem: NSStatusItem, observers = ObserverBag()
+    nonisolated(unsafe) private let statusItem: NSStatusItem
+    private let observers = ObserverBag()
     private let onToggle, onSettings, onEditPopup, onEditMenuBar, onWillShowMenu: () -> Void
     private var stabilizer = MenuBarStabilizer(), widthReserve = MenuBarWidthReserve()
     private var lastRenderState: RenderState?, lastInput: LastInput?
@@ -44,7 +45,10 @@ final class StatusItemController: NSObject {
         showNoReading()
     }
 
-    isolated deinit { NSStatusBar.system.removeStatusItem(statusItem) }
+    deinit {
+        nonisolated(unsafe) let item = statusItem
+        runOnMain { NSStatusBar.system.removeStatusItem(item) }
+    }
 
     var button: NSStatusBarButton? { statusItem.button }
     var attachedMenu: NSMenu? { statusItem.menu }

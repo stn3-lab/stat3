@@ -162,10 +162,14 @@ final class PopupPanels {
     let secondaryWindow: PopupPanel
     private(set) var secondaryView: ModulePanelView?
     private var currentModule: PopupModule?, snapshot: AppSnapshot = .empty, cardAnchor: NSRect = .zero
-    private(set) var lockedModule: PopupModule?, processTimer: Timer?, processPrewarmTask: Task<Void, Never>?
-    private var processTask: Task<Void, Never>?, latestProcesses: [ProcessSample]?, latestProcessesAt: TimeInterval?, lastDrilldownProcessFetch: TimeInterval?
+    private(set) var lockedModule: PopupModule?
+    nonisolated(unsafe) private(set) var processTimer: Timer?
+    nonisolated(unsafe) private(set) var processPrewarmTask: Task<Void, Never>?
+    nonisolated(unsafe) var processTask: Task<Void, Never>?
+    private var latestProcesses: [ProcessSample]?, latestProcessesAt: TimeInterval?, lastDrilldownProcessFetch: TimeInterval?
     private(set) var isArranging = false
-    private var docksRight = true, closeWork: DispatchWorkItem?, keyboardRow: Int?
+    private var docksRight = true, keyboardRow: Int?
+    nonisolated(unsafe) private var closeWork: DispatchWorkItem?
     var warmUpRetryDelay: TimeInterval = 0.25, now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var keyboardNavigation = false, screenFrameProvider: (@MainActor (NSRect) -> NSRect)?
 
@@ -179,9 +183,14 @@ final class PopupPanels {
         self.owner = owner
         secondaryWindow = PopupPanel.makeFloating(size: NSSize(width: 272, height: 120), allowsKey: false, hidesOnDeactivate: false, becomesKeyOnlyIfNeeded: true)
     }
-    isolated deinit {
-        cancelClose()
-        stopProcesses(prewarm: true)
+    deinit {
+        closeWork?.cancel()
+        processTask?.cancel()
+        processPrewarmTask?.cancel()
+        if let timer = processTimer {
+            nonisolated(unsafe) let target = timer
+            runOnMain { target.invalidate() }
+        }
     }
 
     var visibleFrames: [NSRect] { secondaryWindow.isVisible ? [secondaryWindow.frame] : [] }

@@ -105,9 +105,8 @@ extension ModulePanelView {
         let box = lineRect(row: index, line: line)
         guard !box.isNull else { return nil }
         if case .coreRings = rows[index].content { return box }
-        let isComp = if case .composition = rows[index].content { true } else { false }
-        let pad: CGFloat = isComp ? 1 : 4
-        return NSRect(x: sideInset, y: box.minY + pad, width: max(0, bounds.width - sideInset * 2), height: max(isComp ? 1 : 0, box.height - pad * 2))
+        let pad: CGFloat = 1
+        return NSRect(x: sideInset, y: box.minY + pad, width: max(0, bounds.width - sideInset * 2), height: max(1, box.height - pad * 2))
     }
     func plateRect(for index: Int) -> NSRect {
         let frames = rowFrames

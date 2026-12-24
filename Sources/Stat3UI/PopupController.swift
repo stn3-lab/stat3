@@ -8,7 +8,9 @@ final class PopupController {
     let panel: PopupPanel, panels = PopupPanels()
     private(set) var content: PopupContentView?, rows: [PopupCardEntry] = [], currentLayout: SurfaceLayout?
     private(set) var navigationMode: PopupNavigationMode = .dualColumn, drilledModule: PopupModule?, drilldown: PopupDrilldownView?
-    private(set) var selectedCardIndex: Int?, safeModeReason: String?, keyMonitor: Any?, undoStack: [SurfaceLayout] = [], redoStack: [SurfaceLayout] = []
+    private(set) var selectedCardIndex: Int?, safeModeReason: String?
+    nonisolated(unsafe) private(set) var keyMonitor: Any?
+    private(set) var undoStack: [SurfaceLayout] = [], redoStack: [SurfaceLayout] = []
     private(set) var lastSnapshot: AppSnapshot = .empty, isEditing = false, isPaused = false, libraryScopeModule: PopupModule?, library: ControlLibraryWindow?
     private var sourceStopped = false, libraryVisible = false, isClosing = false
     private var drilledMetricCard: Card?, drilldownHistoryWindow: HistoryWindow = .hour
@@ -36,10 +38,14 @@ final class PopupController {
             (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification, nil, { $0.screenOrSpaceDidChange() }),
         ] { observers.add(name, center: center, object: obj) { [weak self] in if let self { handler(self) } } }
     }
-    isolated deinit {
-        removeKeyMonitor()
-        panels.stopProcesses(refresh: false, prewarm: true)
-        cancelDrilldownTasks()
+    deinit {
+        drilldownHistory.task?.cancel()
+        panels.processPrewarmTask?.cancel()
+        panels.processTask?.cancel()
+        if let monitor = keyMonitor {
+            nonisolated(unsafe) let target = monitor
+            runOnMain { NSEvent.removeMonitor(target) }
+        }
     }
 
     var isVisible: Bool { !isClosing && panel.isVisible }
