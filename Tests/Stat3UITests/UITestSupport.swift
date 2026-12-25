@@ -65,6 +65,13 @@ enum UITestSupport {
         return try body()
     }
 
+    static func withUnits<T>(_ units: DisplayUnits, _ body: () throws -> T) rethrows -> T {
+        let previous = MetricFormatter.currentUnits
+        MetricFormatter.currentUnits = units
+        defer { MetricFormatter.currentUnits = previous }
+        return try body()
+    }
+
     @MainActor private struct VisualDefaultsScope {
         let theme: ColorTheme, chartStyle: ChartStyle, language: AppLanguage, appearance: NSAppearance?
         let increaseContrast: Bool?, units: DisplayUnits, restoreMenus: Bool, mainMenu: NSMenu?, windowsMenu: NSMenu?
@@ -319,7 +326,9 @@ enum UITestSupport {
         abs(a.redComponent - b.redComponent) + abs(a.greenComponent - b.greenComponent) + abs(a.blueComponent - b.blueComponent)
     }
     static func srgbPixel(_ rep: NSBitmapImageRep, scale: CGFloat, _ x: CGFloat, _ y: CGFloat) throws -> NSColor {
-        try XCTUnwrap(rep.colorAt(x: Int((x * scale).rounded()), y: Int((y * scale).rounded()))?.usingColorSpace(.sRGB))
+        let px = max(0, min(rep.pixelsWide - 1, Int(floor(x * scale))))
+        let py = max(0, min(rep.pixelsHigh - 1, Int(floor(y * scale))))
+        return try XCTUnwrap(rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB))
     }
     static func assertApprox(_ pairs: [(CGFloat, CGFloat)], accuracy: CGFloat = 0.5, file: StaticString = #filePath, line: UInt = #line) {
         for (a, b) in pairs { XCTAssertEqual(a, b, accuracy: accuracy, file: file, line: line) }

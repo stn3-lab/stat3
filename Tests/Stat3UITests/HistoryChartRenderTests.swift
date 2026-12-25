@@ -209,17 +209,19 @@ final class HistoryChartRenderTests: XCTestCase {
     }
 
     func testSensorHistoriesTitleTheirFullScaleInsteadOfTheSeriesName() throws {
-        let now = U.referenceDate
-        let panel = U.modulePanel(.sensors, snapshot: U.snapshot([U.series(BuiltinMetrics.temperature, 63, attributes: ["sensor": "airflow"], resource: "host", at: now), U.series(BuiltinMetrics.fanSpeed, 1_200, attributes: ["fan": "0"], resource: "host", at: now)], hostResource: "host", at: now), settings: ModulePanelSettings(processCount: 0, sensorsDisplayMode: .all))
-        let tempRow = try U.rowIndex("sensors.temperature", in: panel)
-        for line: Int? in [nil, 0] {
-            let t = try XCTUnwrap(panel.detailTarget(row: tempRow, line: line))
-            XCTAssertTrue(t.scaleHeader && PopupPanels.scaleHeaderText(for: t) == "100°")
+        try U.withUnits(DisplayUnits(temperature: .celsius)) {
+            let now = U.referenceDate
+            let panel = U.modulePanel(.sensors, snapshot: U.snapshot([U.series(BuiltinMetrics.temperature, 63, attributes: ["sensor": "airflow"], resource: "host", at: now), U.series(BuiltinMetrics.fanSpeed, 1_200, attributes: ["fan": "0"], resource: "host", at: now)], hostResource: "host", at: now), settings: ModulePanelSettings(processCount: 0, sensorsDisplayMode: .all))
+            let tempRow = try U.rowIndex("sensors.temperature", in: panel)
+            for line: Int? in [nil, 0] {
+                let t = try XCTUnwrap(panel.detailTarget(row: tempRow, line: line))
+                XCTAssertTrue(t.scaleHeader && PopupPanels.scaleHeaderText(for: t) == "100°")
+            }
+            let fanTarget = try XCTUnwrap(panel.detailTarget(row: try U.rowIndex("sensors.fans", in: panel), line: 0))
+            let lineTarget = try XCTUnwrap(panel.detailTarget(row: tempRow, line: 0))
+            let card = HistoryPanelView(title: lineTarget.title, reading: ChartReading(), window: .hour, scaleMaximum: lineTarget.scaleMaximum, scaleHeaderText: PopupPanels.scaleHeaderText(for: lineTarget))
+            XCTAssertTrue(!fanTarget.scaleHeader && PopupPanels.scaleHeaderText(for: fanTarget) == nil && card.headerText == "100°" && card.headerColor == DS.Color.label)
         }
-        let fanTarget = try XCTUnwrap(panel.detailTarget(row: try U.rowIndex("sensors.fans", in: panel), line: 0))
-        let lineTarget = try XCTUnwrap(panel.detailTarget(row: tempRow, line: 0))
-        let card = HistoryPanelView(title: lineTarget.title, reading: ChartReading(), window: .hour, scaleMaximum: lineTarget.scaleMaximum, scaleHeaderText: PopupPanels.scaleHeaderText(for: lineTarget))
-        XCTAssertTrue(!fanTarget.scaleHeader && PopupPanels.scaleHeaderText(for: fanTarget) == nil && card.headerText == "100°" && card.headerColor == DS.Color.label)
     }
 
     // MARK: - Helpers

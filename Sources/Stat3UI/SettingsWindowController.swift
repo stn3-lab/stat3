@@ -60,7 +60,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     var isReduceTransparencyEnabled: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
 
     private let onChange: (UserSettings) -> Void
-    private var isClosing = false, needsRebuild = false, sidebar: SettingsSidebar?, lastScrollOrigin: NSPoint = .zero
+    private var isClosing = false, needsRebuild = false, sidebarHost: AccessibleMaterialView?, sidebar: SettingsSidebar?, lastScrollOrigin: NSPoint = .zero
     private(set) var selectedPage: Page = .overview, openModule: PopupModule?, pageView: SettingsPageView?, scroll: NSScrollView?
     private(set) var pageBuildCount = 0
     var isWindowVisible: Bool { !isClosing && window?.isVisible == true }
@@ -118,7 +118,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window?.makeFirstResponder(nil)
         [pageView as NSView?, sidebar, sidebar?.superview, window?.contentView].compactMap { $0 }.forEach { $0.subviews.forEach { $0.removeFromSuperview() } }
         scroll?.documentView = nil
-        (scroll, sidebar, pageView, lastScrollOrigin) = (nil, nil, nil, .zero)
+        (scroll, sidebarHost, sidebar, pageView, lastScrollOrigin) = (nil, nil, nil, nil, .zero)
         window?.contentView = NSView(frame: .zero)
         onAction?(.visibilityDidChange)
     }
@@ -153,7 +153,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func refreshDisplayEnvironment(refreshPage: Bool = true) {
-        (sidebar?.superview as? AccessibleMaterialView)?.applyAccessibilityTransparency()
+        (sidebarHost ?? sidebar?.superview as? AccessibleMaterialView)?.applyAccessibilityTransparency()
         window?.contentView?.forEachDescendant { view in
             if view.superview !== sidebar { (view as? LibraryChromeButton)?.refreshAppearance() }
             view.needsDisplay = true
@@ -192,7 +192,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             reduceTransparency: { [weak self] in self?.isReduceTransparencyEnabled() ?? NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency },
             onReduceTransparencyChange: { [weak sidebar] reduced in
                 guard let sidebar else { return }
-                sidebar.withAppearance { sidebar.layer?.backgroundColor = (reduced ? DS.Color.settingsWindowBackground : DS.Color.settingsSidebarScrim).cgColor }
+                sidebar.withAppearance { sidebar.layer?.backgroundColor = (reduced ? DS.Color.settingsSidebarReducedBackground : DS.Color.settingsSidebarScrim).cgColor }
                 sidebar.refreshAppearance()
             },
             hosting: sidebar
@@ -202,7 +202,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         page.controller = self
         let scroll = makeOverlayScrollView(frame: NSRect(x: Self.navWidth, y: 0, width: page.frame.width, height: 640), document: page)
         scroll.automaticallyAdjustsContentInsets = false
-        (self.sidebar, self.scroll, self.pageView) = (sidebar, scroll, page)
+        (self.sidebarHost, self.sidebar, self.scroll, self.pageView) = (sidebarHost, sidebar, scroll, page)
         window.contentView = SettingsShellView(frame: NSRect(x: 0, y: 0, width: 848, height: 640),
                                                sidebarHost: sidebarHost, sidebar: sidebar, scroll: scroll, navWidth: Self.navWidth)
         show(page: selectedPage, scrollOrigin: lastScrollOrigin)

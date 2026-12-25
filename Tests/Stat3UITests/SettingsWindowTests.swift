@@ -558,18 +558,30 @@ final class SettingsWindowTests: XCTestCase {
         h.controller.isReduceTransparencyEnabled = { reduced }
         h.controller.refreshDisplayEnvironment(refreshPage: false)
         let sidebar = try XCTUnwrap(U.views(of: NSVisualEffectView.self, in: h.content).first { $0.material == .sidebar })
+        let sidebarView = try XCTUnwrap(sidebarButtons(in: h.content).first?.superview)
         XCTAssertEqual(sidebar.state, .followsWindowActiveState)
         reduced = true
         h.controller.refreshDisplayEnvironment(refreshPage: false)
-        XCTAssertTrue(try sidebar.state == .inactive && abs((XCTUnwrap(sidebar.subviews.first).layer?.backgroundColor?.alpha ?? 0) - 1) < 0.001)
+        XCTAssertTrue(sidebar.state == .inactive && abs((sidebarView.layer?.backgroundColor?.alpha ?? 0) - 1) < 0.001)
     }
 
     func testShowSettingsPreservesUserWindowPositionWhenAlreadyVisible() throws {
         try U.withSettingsApp(prefix: "stat3-settings-origin", page: .overview, start: false, in: self) { app, _, page in
             let window = try XCTUnwrap(page.window)
             XCTAssertTrue(window.isVisible)
-            window.setFrameOrigin(NSPoint(x: window.frame.origin.x + 87, y: window.frame.origin.y - 43))
+            let initial = window.frame
+            let screen = window.screen ?? NSScreen.main
+            let visible = screen?.visibleFrame
+            let targetX: CGFloat = if let visible {
+                initial.maxX + 87 <= visible.maxX ? initial.origin.x + 87 : max(visible.minX, initial.origin.x - 87)
+            } else { initial.origin.x + 87 }
+            let targetY: CGFloat = if let visible {
+                initial.minY - 43 >= visible.minY ? initial.origin.y - 43 : min(max(visible.minY, visible.maxY - initial.height), initial.origin.y + 43)
+            } else { initial.origin.y - 43 }
+            let constrained = window.constrainFrameRect(NSRect(origin: NSPoint(x: targetX, y: targetY), size: initial.size), to: screen)
+            window.setFrameOrigin(constrained.origin)
             let userOrigin = window.frame.origin
+            XCTAssertNotEqual(userOrigin, initial.origin)
             app.showSettings(page: .general)
             U.assertApprox([(window.frame.origin.x, userOrigin.x), (window.frame.origin.y, userOrigin.y)], accuracy: 0.5)
             XCTAssertEqual(app.surfaces.settingsWindow?.selectedPage, .general)
@@ -728,6 +740,8 @@ final class SettingsWindowTests: XCTestCase {
     func testDisplayEnvironmentAndBackingChangesRefreshSidebarPlatesAndPreviewWithoutClobberingDrag() throws {
         try U.withVisualDefaults(appearance: .darkAqua, increaseContrast: false) {
             let h = try H(page: .menuBar, orderFront: true, fresh: true) {
+                $0.isReduceTransparencyEnabled = { false }
+                $0.refreshDisplayEnvironment(refreshPage: false)
                 $0.update(snapshot: U.snapshot([U.series(BuiltinMetrics.cpuUtilization, 0.42)]),
                           layout: U.menuBarLayout([U.card(BuiltinMetrics.cpuUtilization), U.card(BuiltinMetrics.memoryUtilization)]))
             }

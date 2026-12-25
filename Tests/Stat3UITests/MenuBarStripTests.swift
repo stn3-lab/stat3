@@ -144,8 +144,10 @@ final class MenuBarStripTests: XCTestCase {
     }
 
     func testTemperatureSourcePicksTheChosenSensor() {
-        let snap = snapshot([s(M.temperature, 40, ["sensor": "Ta0p"]), s(M.temperature, 60, ["sensor": "Tp01"])]), temperature = U.binding(M.temperature, chart: .sparkline)
-        for (sensor, expected) in [("Tp01", "60°"), ("Tz99", MetricFormatter.missing)] { XCTAssertEqual(element(temperature, options: options { $0.sensor = sensor }, snapshot: snap).readout, expected) }
+        U.withUnits(DisplayUnits(temperature: .celsius)) {
+            let snap = snapshot([s(M.temperature, 40, ["sensor": "Ta0p"]), s(M.temperature, 60, ["sensor": "Tp01"])]), temperature = U.binding(M.temperature, chart: .sparkline)
+            for (sensor, expected) in [("Tp01", "60°"), ("Tz99", MetricFormatter.missing)] { XCTAssertEqual(element(temperature, options: options { $0.sensor = sensor }, snapshot: snap).readout, expected) }
+        }
     }
 
     func testTheFiveOldSensorMenuBarReadingsDrawAValue() {

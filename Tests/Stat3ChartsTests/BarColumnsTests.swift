@@ -174,7 +174,7 @@ final class BarScaleTests: XCTestCase {
         let pitch = contentWidth / CGFloat(columns)
         let x = Int((DS.Metrics.popupInset + (CGFloat(columns) - 0.5) * pitch) * grid.scale)
 
-        XCTAssertTrue(grid.hasAlpha(x: x, y: 1, threshold: 90), "the cap sits on the top edge")
+        XCTAssertTrue(grid.hasAlpha(x: x, y: Int(0.5 * grid.scale), threshold: 90), "the cap sits on the top edge")
         XCTAssertFalse(grid.hasAlpha(x: x, y: Int(1.5 * grid.scale), threshold: 50),
                        "a 1pt gap separates the cap from the body")
         XCTAssertTrue(grid.hasAlpha(x: x, y: Int(10 * grid.scale), threshold: 90), "the body is below it")

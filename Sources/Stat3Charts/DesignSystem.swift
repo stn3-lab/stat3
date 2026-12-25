@@ -124,6 +124,7 @@ public enum DS {
         public static let controlAccent = NSColor.controlAccentColor, controlBackground = NSColor.controlBackgroundColor
         public static let settingsGroupRim = tinted(.labelColor, alpha: 0.12, highContrastAlpha: 0.35), settingsGroupHighlight = tinted(.white, alpha: 0.04, highContrastAlpha: 0.12)
         public static let settingsSidebarScrim = dynamic(dark: NSColor.black.withAlphaComponent(0.36), light: NSColor.black.withAlphaComponent(0.02))
+        public static let settingsSidebarReducedBackground = tinted(.underPageBackgroundColor, alpha: 1)
         public static let settingsSidebarSelectedFill = darkLabel(0.10, light: NSColor.windowBackgroundColor.withAlphaComponent(0.96))
         public static let settingsSidebarSelectedRim = tinted(.labelColor, alpha: 0.08, highContrastAlpha: 0.30)
         public static let statusOn = NSColor.systemGreen, statusOff = NSColor.tertiaryLabelColor, libraryCategoryAllTint = NSColor.systemGray

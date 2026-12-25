@@ -515,8 +515,9 @@ final class HistoryAxisLabelTests: XCTestCase {
         ])
         XCTAssertGreaterThanOrEqual(view.chartBounds.minY - label.minY, ceil(DS.Font.caption.pointSize))
 
+        let formatter = MetricFormatter(locale: Locale(identifier: "en_US_POSIX"), units: DisplayUnits(temperature: .celsius))
         for (peak, format, expected) in [(1.0, MetricFormat.ratio(fractionDigits: 0), "100%"), (5_000_000, .bytesPerSecond, "5.0 MB/s"), (200_000, .bytesPerSecond, "200 KB/s"), (100, .temperature, "100°"), (50, .power, "50.0 W")] {
-            let text = MetricFormatter().string(value: peak, format: format)
+            let text = formatter.string(value: peak, format: format)
             XCTAssertTrue(text == expected && TextDraw.width(text, font: DS.Font.caption) <= label.width, text)
         }
         let columns = max(1, Int(view.chartBounds.width / DS.Metrics.barPitch)), pitch = view.chartBounds.width / CGFloat(columns)
