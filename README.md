@@ -10,14 +10,11 @@ memory, GPU, disk, network, power, battery, and thermal sensors directly in-proc
 unprivileged APIs, stores tiered history in SQLite, and optionally ingests local OpenTelemetry
 (OTLP/HTTP) metrics over loopback (`127.0.0.1`).
 
-## Screenshots
-
-| Overview Popup | CPU Detail | Power Flow |
-| :---: | :---: | :---: |
-| <img src="docs/images/popup-dark.png" alt="Overview popup with live CPU, GPU, memory, disk, network, power, and temperature cards" width="240"> | <img src="docs/images/panel-cpu-dark.png" alt="CPU detail panel with per-core rings and process table" width="240"> | <img src="docs/images/panel-power-dark.png" alt="Power flow diagram with battery and adapter readings" width="240"> |
-
 <p align="center">
-  <img src="docs/images/settings-overview.png" alt="Settings overview showing the menu bar, popup, screen-edge strip, and Dock tile synchronized from one snapshot" width="560">
+  <img src="docs/images/desktop-hero.webp" alt="Stat3 on a macOS Apple Silicon desktop showing all four synchronized surfaces: Menu Bar, Dropdown Popup and CPU Detail Panel, Screen-Edge Strip, and Live Dock Tile" width="100%">
+</p>
+<p align="center">
+  <em>All four synchronized surfaces on one Apple Silicon desktop: Menu Bar, Dropdown Popup &amp; Detail Panel, Screen-Edge Strip, and Live Dock Tile.</em>
 </p>
 
 ## Features
