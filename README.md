@@ -5,6 +5,8 @@
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](Package.swift)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+English | [简体中文](README.zh-CN.md)
+
 A native, single-process macOS menu-bar monitor for local compute on Apple Silicon. Stat3 reads CPU,
 memory, GPU, disk, network, power, battery, and thermal sensors directly in-process using public
 unprivileged APIs, stores tiered history in SQLite, and optionally ingests local OpenTelemetry
@@ -145,8 +147,9 @@ background daemons:
 2. Enable the **OTLP/HTTP receiver** in **Settings -> Sources & Diagnostics** (`127.0.0.1:4318` by
    default).
 3. Push OTLP/HTTP JSON or protobuf payloads to `http://127.0.0.1:4318/v1/metrics` — see
-   [examples/otlp-http-metrics.json](examples/otlp-http-metrics.json) and
-   [examples/README.md](examples/README.md) for a ready-to-run `curl` command.
+   [examples/otlp-http-metrics.json](examples/otlp-http-metrics.json),
+   [examples/README.md](examples/README.md), and the
+   [Local AI integration guide](docs/LOCAL_AI_GUIDE.md) for Ollama, LM Studio, MLX, and vLLM.
 
 ## Privacy & Design Guarantees
 

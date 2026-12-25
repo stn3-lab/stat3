@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a new metric, display mode, OTLP bridge, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Stat3 is built around strict architectural guarantees (see `AGENTS.md` and `docs/ARCHITECTURE.md`). Proposals that fit within those boundaries are much easier to ship.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or question are you trying to answer on your Mac?
+      placeholder: "When running local models on Apple Silicon, I want to see..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how this should look or work in the menu bar, popup, settings, or OTLP receiver.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Could this already be solved with a declarative JSON card in `~/Library/Application Support/Stat3/declarations/` and loopback OTLP?
+  - type: checkboxes
+    id: red-lines
+    attributes:
+      label: Design red-line check
+      description: Confirm whether this request stays within Stat3's core invariants.
+      options:
+        - label: Works inside one unprivileged process (no root, daemon, helper, or subprocess)
+        - label: Requires no new outbound network calls by default
+        - label: Requires no extra macOS permissions (Accessibility, Screen Recording, Location, Notifications, etc.)
+        - label: Never fabricates placeholder numbers when data is missing or unreadable

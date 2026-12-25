@@ -237,16 +237,28 @@ public struct DocumentsCheck: HarnessCheck {
         )]
     }
 
+    private static let localizedDocumentPaths: Set<String> = [
+        "README.zh-CN.md",
+        "docs/LAUNCH_KIT.md",
+    ]
+    private static let readmeLanguageSwitcherLine =
+        "English | [\u{7B80}\u{4F53}\u{4E2D}\u{6587}](README.zh-CN.md)"
+
     private func english(in repository: Repository, paths: [String]) -> [Finding] {
         var findings: [Finding] = []
         let allowed: [String] = ["Resources/en.json", "Resources/zh-Hans.json"]
 
         for path in paths {
-            if allowed.contains(where: { path.hasSuffix($0) }) { continue }
+            if allowed.contains(where: { path.hasSuffix($0) })
+                || DocumentsCheck.localizedDocumentPaths.contains(path) { continue }
             guard let text = repository.text(path) else { continue }
 
             for (number, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
                 guard line.utf8.contains(where: { $0 >= 0x80 }) else { continue }
+                if path == "README.md",
+                   line.trimmingCharacters(in: .whitespaces) == DocumentsCheck.readmeLanguageSwitcherLine {
+                    continue
+                }
                 let prose = DocumentsCheck.strippingInlineCode(String(line))
                 let words = prose.split(whereSeparator: { $0 == " " || $0 == "\t" })
                 var nonLatinWords: Set<String> = []

@@ -92,6 +92,14 @@ final class DocumentsTests: XCTestCase {
 
         try tree.write("Sources/Stat3UI/Resources/zh-Hans.json", "{\"title\": \"\u{5B8C}\u{6210}\"}\n")
         XCTAssertFalse(findings(tree).contains { $0.path == "Sources/Stat3UI/Resources/zh-Hans.json" })
+
+        try tree.write("README.zh-CN.md", "# Stat3\n\n\u{7B80}\u{4F53}\u{4E2D}\u{6587}\u{8BF4}\u{660E}\u{3002}\n")
+        try tree.write("docs/LAUNCH_KIT.md", "# Launch Kit\n\n\u{4E2D}\u{6587}\u{8349}\u{7A3F}\u{3002}\n")
+        try tree.write(
+            "README.md",
+            "# Fixture\n\nEnglish | [\u{7B80}\u{4F53}\u{4E2D}\u{6587}](README.zh-CN.md)\n"
+        )
+        XCTAssertTrue(findings(tree).isEmpty, findings(tree).map(\.description).joined(separator: "\n"))
     }
 
     func testStaleFactsAndDraftFilenames() throws {

@@ -1,0 +1,69 @@
+name: Bug report
+description: Report a crash, wrong sensor reading, UI glitch, or OTLP receiver issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in Stat3. Please check that you are running **macOS 14+ on Apple Silicon** (Intel Macs are intentionally kept in safe mode).
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      placeholder: "e.g. macOS 15.3.1 (24D70)"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac model and Apple Silicon chip
+      placeholder: "e.g. MacBook Pro 14-inch (M3 Pro, 36 GB)"
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: Stat3 version and install method
+      placeholder: "e.g. v0.1.0 (DMG / Homebrew / built from commit abc1234)"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Menu bar
+        - Overview popup & detail panels
+        - Screen-edge strip / Dock tile
+        - Sensors & readings (CPU / GPU / Memory / Disk / Network / Power / Thermal)
+        - SQLite history & disk writes
+        - Loopback OTLP receiver & Local AI preset
+        - Settings & localization (en / zh-Hans)
+        - Packaging / DMG / installation
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Stat3 and enable...
+        2. Click...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: Tell us what you expected to see and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics, logs, or screenshots (optional)
+      description: |
+        Stat3 collects zero telemetry. Paste relevant lines from **Settings -> Sources & Diagnostics**, `swift run stat3-probe`, or crash logs (remove any private info first).
+      render: text
